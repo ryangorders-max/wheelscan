@@ -155,6 +155,13 @@ def read_config() -> dict:
     data.setdefault("ccDteHigh", 35)
     data.setdefault("minQuality", "Any")
     data.setdefault("openOptions", [])
+    if "quickWatch" not in data:
+        # a config written before the watchlist existed (or seeded before this
+        # default shipped) picks up the default list once; edits then persist
+        try:
+            data["quickWatch"] = json.loads(CONFIG_DEFAULT.read_text()).get("quickWatch")
+        except Exception:
+            data["quickWatch"] = None
     data["watchlist"] = _normalize_watchlist(data.get("watchlist", []))
     return data
 
