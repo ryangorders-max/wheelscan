@@ -2175,6 +2175,49 @@ function daysUntil(iso) {
   return Math.round((d - now) / 86400000);
 }
 
+// Where the price sits in its 52-week range: bottom fifth green, top fifth
+// red. Measured as a share of the range (not % above the low) so a stock
+// with a 5x range and a sleepy one compare fairly. A range position, not a
+// buy/sell call.
+function rangeInfo(q) {
+  if (!q || q.low52 == null || q.high52 == null || q.high52 <= q.low52) return null;
+  const pos = Math.min(1, Math.max(0, (q.last - q.low52) / (q.high52 - q.low52)));
+  const aboveLow = (q.last / q.low52 - 1) * 100, belowHigh = (1 - q.last / q.high52) * 100;
+  const tone = pos <= 0.2 ? 'low' : pos >= 0.8 ? 'high' : 'mid';
+  return { pos, aboveLow, belowHigh, tone };
+}
+
+function RangeBar({ q }) {
+  const r = rangeInfo(q);
+  if (!r) return null;
+  const dot = { low: 'bg-green-400', high: 'bg-red-400', mid: 'bg-gray-400' }[r.tone];
+  const txt = { low: 'text-green-400', high: 'text-red-400', mid: 'text-gray-500' }[r.tone];
+  return (
+    <div className="mt-1.5 flex items-center gap-2 text-[11px] font-mono">
+      <span className="text-gray-600">{q.low52.toFixed(2)}</span>
+      <div className="relative flex-1 h-1.5 rounded-full bg-gray-800">
+        <div className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full ${dot}`} style={{ left: `${r.pos * 100}%` }} />
+      </div>
+      <span className="text-gray-600">{q.high52.toFixed(2)}</span>
+      <span className={`w-20 text-right ${txt}`}>{r.pos >= 0.5 ? `${r.belowHigh.toFixed(0)}% off hi` : `+${r.aboveLow.toFixed(0)}% off lo`}</span>
+    </div>
+  );
+}
+
+// Positions first, then sectors (A–Z), unknown sector last; within a group
+// your own order is kept, so ↑/↓ still works.
+function groupWatch(data) {
+  const held = data.symbols.filter(s => (data.held[s] || []).length);
+  const rest = data.symbols.filter(s => !(data.held[s] || []).length);
+  const bySector = {};
+  for (const s of rest) {
+    const sec = (data.sectors && data.sectors[s] && data.sectors[s].sector) || 'Other';
+    (bySector[sec] = bySector[sec] || []).push(s);
+  }
+  const names = Object.keys(bySector).sort((a, b) => (a === 'Other') - (b === 'Other') || a.localeCompare(b));
+  return [...(held.length ? [{ title: 'Your positions', syms: held }] : []), ...names.map(n => ({ title: n, syms: bySector[n] }))];
+}
+
 function WatchTab() {
   const [data, setData]       = useState(null);
   const [err, setErr]         = useState('');
@@ -2254,8 +2297,12 @@ function WatchTab() {
       {!data ? <p className="text-gray-500 text-sm px-1">Loading…</p>
         : data.symbols.length === 0 ? <p className="text-gray-500 text-sm px-1">Add a ticker to start.</p>
         : (
+        <div className="flex flex-col gap-4">
+        {groupWatch(data).map(g => (
+        <div key={g.title}>
+        <div className="text-xs font-semibold uppercase tracking-wide text-gray-500 px-1 mb-1.5">{g.title} <span className="text-gray-700">{g.syms.length}</span></div>
         <div className="flex flex-col divide-y divide-gray-800 bg-gray-900 rounded-xl border border-gray-800">
-          {data.symbols.map(sym => {
+          {g.syms.map(sym => {
             const q = data.quotes[sym], held = data.held[sym] || [], er = daysUntil(data.earnings[sym]);
             const up = (q?.changePct ?? 0) >= 0, isOpen = open === sym;
             return (
@@ -2279,7 +2326,8 @@ function WatchTab() {
                   </div>
                   {q && q.low != null && q.high != null && (
                     <div className="mt-1 text-[11px] font-mono text-gray-500">day {q.low.toFixed(2)} – {q.high.toFixed(2)}
-                      {q.low52 != null && q.high52 != null && <span> · 52w {q.low52.toFixed(2)} – {q.high52.toFixed(2)}</span>}</div>)}
+                      {data.sectors?.[sym]?.industry && <span className="font-sans text-gray-600"> · {data.sectors[sym].industry}</span>}</div>)}
+                  <RangeBar q={q} />
                 </button>
                 {isOpen && (
                   <div className="px-3 pb-3">
@@ -2299,6 +2347,8 @@ function WatchTab() {
                   </div>)}
               </div>);
           })}
+        </div>
+        </div>))}
         </div>)}
     </div>
   );

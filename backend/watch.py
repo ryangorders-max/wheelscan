@@ -9,9 +9,12 @@ open screens don't double the Schwab traffic.
 """
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from datetime import date
+from pathlib import Path
 
 import yfinance as yf
 
@@ -19,6 +22,16 @@ import earnings_av
 import schwab_source
 
 CACHE_S = 10
+
+# Sector/industry per symbol, for grouping the list. It barely ever changes,
+# so it's fetched once (yfinance .info, slow) in the background and cached
+# on the volume for 30 days; a new ticker shows under "Other" until it lands.
+DATA_DIR = Path(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", Path(__file__).parent))
+SECTOR_PATH = DATA_DIR / "sector_cache.json"
+SECTOR_TTL_S = 30 * 86400
+FUND_TYPES = {"ETF", "MUTUALFUND", "CLOSEDENDFUND"}
+_sector_lock = threading.Lock()
+_sector_running = False
 _lock = threading.Lock()
 _cache: dict = {"key": None, "at": 0.0, "data": None}
 
@@ -41,6 +54,48 @@ def _yf_quotes(symbols: list[str]) -> dict[str, dict]:
         except Exception:
             continue
     return out
+
+
+def _load_sectors() -> dict:
+    try:
+        return json.loads(SECTOR_PATH.read_text()) if SECTOR_PATH.exists() else {}
+    except Exception:
+        return {}
+
+
+def _fetch_sectors(symbols: list[str]) -> None:
+    global _sector_running
+    try:
+        cache = _load_sectors()
+        for s in symbols:
+            try:
+                info = yf.Ticker(s).info or {}
+            except Exception:
+                continue
+            qt = (info.get("quoteType") or "").upper()
+            sector = "Funds & ETFs" if qt in FUND_TYPES else (info.get("sector") or "")
+            cache[s] = {"sector": sector, "industry": info.get("industry") or "", "at": time.time()}
+            try:
+                SECTOR_PATH.write_text(json.dumps(cache))
+            except Exception:
+                pass
+    finally:
+        with _sector_lock:
+            _sector_running = False
+
+
+def _sectors(symbols: list[str]) -> dict[str, dict]:
+    """Cached sector/industry; missing or stale ones are fetched in the background."""
+    global _sector_running
+    cache = _load_sectors()
+    now = time.time()
+    todo = [s for s in symbols if now - (cache.get(s) or {}).get("at", 0) > SECTOR_TTL_S]
+    with _sector_lock:
+        if todo and not _sector_running:
+            _sector_running = True
+            threading.Thread(target=_fetch_sectors, args=(todo,), daemon=True).start()
+    return {s: {"sector": c.get("sector") or "", "industry": c.get("industry") or ""}
+            for s, c in cache.items() if s in symbols}
 
 
 def _held(cfg: dict) -> dict[str, list[str]]:
@@ -92,5 +147,6 @@ def get_watch(cfg: dict) -> dict:
 
     return {
         "symbols": symbols, "quotes": quotes, "earnings": earnings, "held": _held(cfg),
+        "sectors": _sectors(symbols),
         "source": source, "schwabError": err, "asOf": int(time.time()),
     }
