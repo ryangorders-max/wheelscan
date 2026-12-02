@@ -15,6 +15,7 @@ import council
 from quality import attach_quality
 from rolls import get_rolls
 from watch import get_watch
+from fundamentals import get_fundamentals
 from exposure import get_exposure
 import schwab_source
 
@@ -264,6 +265,12 @@ def rolls(req: RollRequest):
 def exposure():
     """Capital by name, sector and quality grade: shares at market + put collateral."""
     return get_exposure(read_config(), QUALITY_PATH)
+
+
+@app.get("/fundamentals/{symbol}")
+def fundamentals(symbol: str):
+    """Key fundamentals for the watchlist card (Schwab, yfinance fallback; 6h cache)."""
+    return get_fundamentals(symbol)
 
 
 @app.get("/watch")

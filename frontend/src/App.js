@@ -2334,6 +2334,49 @@ function groupWatch(data) {
   return [...(held.length ? [{ title: 'Your positions', syms: held }] : []), ...names.map(n => ({ title: n, syms: bySector[n] }))];
 }
 
+// Tap-to-expand fundamentals for one name (Schwab, yfinance fallback).
+function FundCard({ sym }) {
+  const [f, setF] = useState(null);
+  useEffect(() => {
+    let live = true;
+    fetch(`${API}/fundamentals/${sym}`).then(r => r.json()).then(d => { if (live) setF(d); }).catch(() => {});
+    return () => { live = false; };
+  }, [sym]);
+  if (!f) return <div className="text-[11px] text-gray-600 mt-2">Loading fundamentals…</div>;
+  if (f.error) return null;
+  const pct = v => v == null ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(1)}%`;
+  const plain = v => v == null ? '—' : `${v.toFixed(1)}%`;
+  const cap = v => v == null ? '—' : v >= 1e12 ? `$${(v / 1e12).toFixed(2)}T` : v >= 1e9 ? `$${(v / 1e9).toFixed(1)}B` : `$${(v / 1e6).toFixed(0)}M`;
+  const de = f.debtToEquity == null ? null : f.debtToEquity > 10 ? f.debtToEquity / 100 : f.debtToEquity;
+  const tone = v => v == null ? 'text-gray-300' : v < 0 ? 'text-red-400' : 'text-gray-100';
+  const items = [
+    ['Market cap', cap(f.marketCap), 'text-gray-100'],
+    ['P/E', f.pe ? `${f.pe.toFixed(1)}×` : 'n/a — no profit', 'text-gray-100'],
+    ['Revenue growth', pct(f.revenueGrowth), tone(f.revenueGrowth)],
+    ['Gross margin', plain(f.grossMargin), tone(f.grossMargin)],
+    ['Operating margin', plain(f.operatingMargin), tone(f.operatingMargin)],
+    ['Net margin', plain(f.netMargin), tone(f.netMargin)],
+    ['Debt / equity', de == null ? '—' : `${de.toFixed(2)}×`, 'text-gray-100'],
+    ['Dividend yield', f.dividendYield ? plain(f.dividendYield) : 'none', 'text-gray-100'],
+  ];
+  return (
+    <div className="mt-3">
+      {f.beta != null && (
+        <div className="text-xs mb-2">
+          <span className="text-gray-400">Beta </span>
+          <span className={`font-mono font-semibold ${f.beta >= 2 ? 'text-orange-300' : 'text-gray-100'}`}>{f.beta.toFixed(2)}</span>
+          <span className="text-gray-500"> — tends to move ~{f.beta.toFixed(1)}× as much as the market
+            {f.beta >= 2 ? '; a given cushion protects you less here' : ''}</span>
+        </div>)}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-1 text-xs">
+        {items.map(([k, v, c]) => (
+          <div key={k} className="flex justify-between gap-2"><span className="text-gray-500">{k}</span><span className={`font-mono ${c}`}>{v}</span></div>))}
+      </div>
+      <div className="text-[10px] text-gray-600 mt-1">Trailing 12 months · {f.source === 'schwab' ? 'Schwab' : 'Yahoo'}</div>
+    </div>
+  );
+}
+
 function WatchTab() {
   const [data, setData]       = useState(null);
   const [err, setErr]         = useState('');
@@ -2465,7 +2508,12 @@ function WatchTab() {
                     </div>
                     <iframe key={sym + range} title={`${sym} chart`} src={chartSrc(sym)}
                       className="w-full h-[300px] rounded-lg border border-gray-800" />
-                    {data.earnings[sym] && <div className="text-[11px] text-gray-500 mt-1">Next earnings {data.earnings[sym]}</div>}
+                    <div className="flex justify-between items-center mt-1">
+                      <span className="text-[11px] text-gray-500">{data.earnings[sym] ? `Next earnings ${data.earnings[sym]}` : ''}</span>
+                      <a href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(sym)}`} target="_blank" rel="noopener noreferrer"
+                        className="text-[11px] text-indigo-300 underline">Open in TradingView ↗</a>
+                    </div>
+                    <FundCard sym={sym} />
                   </div>)}
               </div>);
           })}
