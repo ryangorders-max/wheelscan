@@ -2387,9 +2387,15 @@ function WatchTab() {
     saveSymbols(list).catch(() => {});
   }
 
-  const chartSrc = sym => 'https://s.tradingview.com/embed-widget/mini-symbol-overview/?locale=en#' +
-    encodeURIComponent(JSON.stringify({ symbol: sym, width: '100%', height: 220, dateRange: range === '1D' ? '1D' : range,
-      colorTheme: 'dark', isTransparent: true, autosize: true, largeChartUrl: '' }));
+  // TradingView's full chart widget in candlestick mode (style=1). Each range
+  // button picks a bar size that fits it: 5-minute candles for today, hourly
+  // for a month, daily for three months, weekly for a year.
+  const CANDLE_INTERVAL = { '1D': '5', '1M': '60', '3M': 'D', '12M': 'W' };
+  const chartSrc = sym => 'https://s.tradingview.com/widgetembed/?' + new URLSearchParams({
+    symbol: sym, interval: CANDLE_INTERVAL[range] || 'D', style: '1', theme: 'dark', locale: 'en',
+    timezone: 'America/New_York', hidesidetoolbar: '1', hidetoptoolbar: '1', symboledit: '0',
+    saveimage: '0', withdateranges: '0', hide_legend: '0', studies: '[]', toolbarbg: '111827',
+  }).toString();
 
   const asOf = data?.asOf ? new Date(data.asOf * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }) : '';
 
@@ -2458,7 +2464,7 @@ function WatchTab() {
                       </div>
                     </div>
                     <iframe key={sym + range} title={`${sym} chart`} src={chartSrc(sym)}
-                      className="w-full h-[220px] rounded-lg border border-gray-800" />
+                      className="w-full h-[300px] rounded-lg border border-gray-800" />
                     {data.earnings[sym] && <div className="text-[11px] text-gray-500 mt-1">Next earnings {data.earnings[sym]}</div>}
                   </div>)}
               </div>);
