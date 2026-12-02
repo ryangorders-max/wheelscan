@@ -1036,6 +1036,7 @@ const COLUMNS = [
   { col: 'rocAnnualized', label: 'Ann ROC %' },
   { col: 'cushion',       label: 'Cushion %' },
   { col: 'quality',       label: 'Quality' },
+  { col: 'trend200',      label: 'vs 200d' },
   { col: 'wheelScore',    label: 'Score' },
   { col: 'earnings',      label: 'Earnings' },
   { col: 'cap',           label: 'Cap' },
@@ -1057,6 +1058,7 @@ function getValue(row, col) {
     case 'rocAnnualized': return c?.rocAnnualized;
     case 'cushion':       return cushionPct(row);
     case 'quality':       return row.quality?.grade ? 'EDCBA'.indexOf(row.quality.grade) : -1;
+    case 'trend200':      return row.vsSma200Pct;
     case 'wheelScore':    return row.wheelScore;
     case 'earnings':      return row.earningsDate;
     case 'cap':           return c?.exceedsCollateralCap ? 1 : 0;
@@ -1361,6 +1363,7 @@ function ScreenerTab({ minROC, collateralFloor, collateralCap, minPremium, hideE
                           {fmt.pct1(cushionPct(row))}
                         </td>
                         <td className="px-3 py-2 text-center"><QualityBadge q={row.quality} /></td>
+                        <td className="px-3 py-2"><TrendCell row={row} /></td>
                         <td className="px-3 py-2 font-mono font-bold text-center">
                           <ScoreCell score={row.wheelScore} breakdown={row.scoreBreakdown} />
                         </td>
@@ -1720,6 +1723,118 @@ function RollBoard() {
   );
 }
 
+// ─── TREND (200-day average + RSI) ──────────────────────────────────────────
+// Red when price is under a 200-day average that is itself falling: selling a
+// put there is betting against the trend. RSI under 30 = stretched to the
+// downside (often a better entry); over 70 = stretched up.
+function TrendCell({ row }) {
+  const v = row.vsSma200Pct, slope = row.sma200Slope, rsi = row.rsi14;
+  if (v == null && rsi == null) return <span className="text-gray-600 text-xs">—</span>;
+  const falling = v != null && v < 0 && slope != null && slope < 0;
+  const cls = v == null ? 'text-gray-500' : falling ? 'text-red-400' : v < 0 ? 'text-orange-300' : 'text-green-400';
+  const tip = [
+    v != null ? `Price ${v >= 0 ? 'above' : 'below'} the 200-day average (${fmt.dollar(row.sma200)}) by ${Math.abs(v)}%` : null,
+    slope != null ? `200-day average ${slope >= 0 ? 'rising' : 'falling'} ${Math.abs(slope)}% over the last month` : null,
+    falling ? 'Below a falling 200-day: selling puts into a downtrend' : null,
+    rsi != null ? `RSI(14) ${rsi}${rsi <= 30 ? ' — oversold' : rsi >= 70 ? ' — overbought' : ''}` : null,
+  ].filter(Boolean).join('\n');
+  return (
+    <div className="font-mono text-xs leading-4 cursor-help whitespace-nowrap" title={tip}>
+      <div className={`font-semibold ${cls}`}>{v == null ? '—' : `${v > 0 ? '+' : ''}${v}%`}{falling && ' ↓'}</div>
+      {rsi != null && <div className={rsi <= 30 ? 'text-green-300' : rsi >= 70 ? 'text-orange-300' : 'text-gray-500'}>RSI {Math.round(rsi)}</div>}
+    </div>
+  );
+}
+
+// ─── EXPOSURE ────────────────────────────────────────────────────────────────
+// Capital by name, sector and quality grade: shares at market value plus cash
+// committed to short puts. Percent of what's deployed here, not the account.
+function ExposureBoard() {
+  const [d, setD]       = useState(null);
+  const [err, setErr]   = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setBusy(true);
+    try {
+      const r = await fetch(`${API}/exposure`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      setD(await r.json()); setErr('');
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(false); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const k = v => v >= 1000 ? `$${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}k` : `$${Math.round(v)}`;
+  function Bars({ items, color }) {
+    return (
+      <div className="flex flex-col gap-1.5">
+        {items.map(x => (
+          <div key={x.name} className="grid grid-cols-[minmax(0,9rem)_1fr_4.5rem] items-center gap-2 text-xs">
+            <span className="text-gray-300 truncate" title={x.name}>{x.name}</span>
+            <div className="h-2 rounded-full bg-gray-800 overflow-hidden"><div className={`h-full ${color}`} style={{ width: `${Math.min(100, x.pct)}%` }} /></div>
+            <span className="font-mono text-gray-400 text-right">{x.pct}%</span>
+          </div>))}
+      </div>);
+  }
+  const gradeColor = { A: 'bg-green-500', B: 'bg-emerald-600', C: 'bg-yellow-500', D: 'bg-red-500' };
+
+  return (
+    <div className="mb-6 bg-gray-900 border border-gray-700 rounded-xl p-4">
+      <div className="flex items-start justify-between gap-3 mb-3">
+        <div>
+          <h3 className="text-sm font-semibold text-gray-200">Exposure</h3>
+          <p className="text-xs text-gray-500">Shares at market + cash held against short puts. % of capital deployed here, not your whole account.</p>
+        </div>
+        <button onClick={load} disabled={busy} className="px-3 py-1 bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-white text-xs rounded">{busy ? '…' : '↻'}</button>
+      </div>
+      {err && <p className="text-red-400 text-xs">{err}</p>}
+      {d && (d.total === 0 ? <p className="text-gray-500 text-sm">No share counts or open puts entered yet.</p> : (<>
+        <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm font-mono mb-3">
+          <span className="text-gray-400">Deployed <span className="text-gray-100">{k(d.total)}</span></span>
+          <span className="text-gray-400">Shares <span className="text-gray-100">{k(d.sharesTotal)}</span></span>
+          <span className="text-gray-400">Put collateral <span className="text-gray-100">{k(d.collateralTotal)}</span></span>
+          {d.source === 'yfinance' && <span className="text-orange-400 text-xs">delayed prices</span>}
+        </div>
+        {d.flags.length > 0 && (
+          <div className="mb-3 flex flex-col gap-1">
+            {d.flags.map(f => <div key={f} className="text-xs text-orange-300">⚠ {f}</div>)}
+          </div>)}
+        <div className="grid gap-5 md:grid-cols-2 mb-4">
+          <div><div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1.5">By sector</div><Bars items={d.bySector} color="bg-indigo-500" /></div>
+          <div><div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1.5">By quality grade</div>
+            <div className="flex flex-col gap-1.5">
+              {d.byGrade.map(x => (
+                <div key={x.name} className="grid grid-cols-[minmax(0,9rem)_1fr_4.5rem] items-center gap-2 text-xs">
+                  <span className="text-gray-300">{x.name}</span>
+                  <div className="h-2 rounded-full bg-gray-800 overflow-hidden"><div className={`h-full ${gradeColor[x.name] || 'bg-gray-500'}`} style={{ width: `${Math.min(100, x.pct)}%` }} /></div>
+                  <span className="font-mono text-gray-400 text-right">{x.pct}%</span>
+                </div>))}
+            </div>
+          </div>
+        </div>
+        <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1.5">By name</div>
+        <div className="flex flex-col gap-1.5">
+          {d.rows.map(r => (
+            <div key={r.symbol} className="grid grid-cols-[4rem_1fr_5rem_4.5rem] items-center gap-2 text-xs">
+              <span className="font-bold text-white">{r.symbol}{r.grade && <span className="ml-1 font-normal text-gray-500">{r.grade}</span>}</span>
+              <div className="h-2 rounded-full bg-gray-800 overflow-hidden flex" title={`Shares ${k(r.sharesValue)} · put collateral ${k(r.putCollateral)}`}>
+                <div className="h-full bg-indigo-500" style={{ width: `${d.total ? r.sharesValue / d.total * 100 : 0}%` }} />
+                <div className="h-full bg-amber-500" style={{ width: `${d.total ? r.putCollateral / d.total * 100 : 0}%` }} />
+              </div>
+              <span className="font-mono text-gray-400 text-right">{k(r.total)}</span>
+              <span className={`font-mono text-right ${r.pct > 15 ? 'text-orange-300' : 'text-gray-400'}`}>{r.pct}%</span>
+            </div>))}
+        </div>
+        <div className="mt-2 flex gap-4 text-[11px] text-gray-500">
+          <span><span className="inline-block w-2 h-2 rounded-sm bg-indigo-500 mr-1" />shares</span>
+          <span><span className="inline-block w-2 h-2 rounded-sm bg-amber-500 mr-1" />put collateral</span>
+        </div>
+      </>))}
+    </div>
+  );
+}
+
 // ─── COVERED-CALL BOARD ──────────────────────────────────────────────────────
 // One scan across every position with a cost basis + shares. For each lot:
 // the target-delta call (any strike, with the $ locked in if called) next to
@@ -1947,6 +2062,7 @@ function PositionsTab() {
       <p className="text-xs text-gray-600 mb-1">Changes save immediately. The Screener uses this list on next scan. Add a cost basis and share count to run a covered-call scan.</p>
       <p className="text-xs text-gray-700 mb-5">Positions persist across redeploys as long as a Railway volume is attached to this service. Without one, edits still live in the running container and reset to <code className="text-gray-600">config.default.json</code> on the next deploy.</p>
 
+      <ExposureBoard />
       <CoveredCallBoard positionCount={watchlist.filter(w => w.costBasis && (w.shares ?? 0) >= 100).length} />
       <RollBoard />
 

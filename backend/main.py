@@ -15,6 +15,7 @@ import council
 from quality import attach_quality
 from rolls import get_rolls
 from watch import get_watch
+from exposure import get_exposure
 import schwab_source
 
 BASE_DIR           = Path(__file__).parent
@@ -257,6 +258,12 @@ def rolls(req: RollRequest):
         qty=req.qty, open_premium=req.openPremium,
         credit_so_far=req.creditSoFar, cost_basis=req.costBasis,
     )
+
+
+@app.get("/exposure")
+def exposure():
+    """Capital by name, sector and quality grade: shares at market + put collateral."""
+    return get_exposure(read_config(), QUALITY_PATH)
 
 
 @app.get("/watch")

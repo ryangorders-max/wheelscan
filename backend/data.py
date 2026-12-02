@@ -182,15 +182,18 @@ def _parse_earnings(t: yf.Ticker) -> Optional[date]:
 
 def _price_stats(t: yf.Ticker) -> dict:
     """
-    Fetch 60 days of daily closes once and derive:
-      hv30  – 30-day annualised realised vol (decimal, e.g. 0.85)
-      sma20 – 20-day simple moving average of close prices
+    Fetch a year of daily closes once and derive:
+      hv30       – 30-day annualised realised vol (decimal, e.g. 0.85)
+      sma20      – 20-day simple moving average of close prices
+      sma200     – 200-day simple moving average
+      sma200Slope– % change of the 200-day average over the last 20 sessions
+      rsi14      – 14-day RSI (Wilder smoothing)
     Returns a dict; missing fields are None.
     """
-    out = {"hv30": None, "sma20": None}
+    out = {"hv30": None, "sma20": None, "sma200": None, "sma200Slope": None, "rsi14": None}
     try:
         import numpy as np
-        hist = t.history(period="60d")
+        hist = t.history(period="1y")
         if hist.empty or len(hist) < 20:
             return out
         closes = hist["Close"].dropna()
@@ -204,6 +207,21 @@ def _price_stats(t: yf.Ticker) -> dict:
         # 20-day SMA
         if len(closes) >= 20:
             out["sma20"] = float(closes.tail(20).mean())
+
+        # 200-day SMA and its direction over the last month of sessions
+        if len(closes) >= 200:
+            sma200 = closes.rolling(200).mean()
+            out["sma200"] = float(sma200.iloc[-1])
+            if len(closes) >= 220 and sma200.iloc[-21] > 0:
+                out["sma200Slope"] = float((sma200.iloc[-1] / sma200.iloc[-21] - 1) * 100)
+
+        # RSI(14), Wilder smoothing
+        if len(closes) >= 30:
+            delta = closes.diff().dropna()
+            gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+            loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+            g, l = float(gain.iloc[-1]), float(loss.iloc[-1])
+            out["rsi14"] = 100.0 if l == 0 else float(100 - 100 / (1 + g / l))
     except Exception:
         pass
     return out
@@ -271,6 +289,10 @@ def _fetch_symbol(symbol: str, config: dict) -> dict:
         "iv30": round(iv30 * 100, 2) if iv30 else None,
         "hv30": round(hv30 * 100, 2) if hv30 else None,
         "sma20": round(sma20, 4) if sma20 else None,
+        "sma200": round(pstats["sma200"], 2) if pstats["sma200"] else None,
+        "vsSma200Pct": round((price / pstats["sma200"] - 1) * 100, 1) if (price and pstats["sma200"]) else None,
+        "sma200Slope": round(pstats["sma200Slope"], 2) if pstats["sma200Slope"] is not None else None,
+        "rsi14": round(pstats["rsi14"], 1) if pstats["rsi14"] is not None else None,
         "earningsDate": earnings_date.isoformat() if earnings_date else None,
         "week52High": info.get("fiftyTwoWeekHigh"),
         "week52Low": info.get("fiftyTwoWeekLow"),
