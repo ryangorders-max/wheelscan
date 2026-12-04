@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi.responses import StreamingResponse
 
@@ -117,6 +117,7 @@ class Config(BaseModel):
     minQuality: str = "Any"        # Any | A | B | C — UI filter only, never scored
     openOptions: List[OpenOption] = []
     quickWatch: Optional[List[str]] = None   # phone watchlist; None = start with what you hold
+    watchTargets: Dict[str, float] = {}      # watchlist entry level per symbol (buy-below price)
     minROC: float
     targetROC: float
     targetDelta: float
@@ -164,6 +165,17 @@ def read_config() -> dict:
             data["quickWatch"] = json.loads(CONFIG_DEFAULT.read_text()).get("quickWatch")
         except Exception:
             data["quickWatch"] = None
+    if "watchTargets" not in data:
+        # one-time seed: entry levels from the default config, and their
+        # symbols appended to the watchlist so they show up without a tap
+        try:
+            seed = json.loads(CONFIG_DEFAULT.read_text()).get("watchTargets") or {}
+        except Exception:
+            seed = {}
+        data["watchTargets"] = seed
+        if data.get("quickWatch") is not None:
+            data["quickWatch"] = data["quickWatch"] + [s for s in seed if s not in data["quickWatch"]]
+    data["watchTargets"] = {str(k).upper(): float(v) for k, v in (data.get("watchTargets") or {}).items() if v}
     data["watchlist"] = _normalize_watchlist(data.get("watchlist", []))
     return data
 

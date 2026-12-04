@@ -2377,6 +2377,20 @@ function FundCard({ sym }) {
   );
 }
 
+// Set or clear a symbol's entry level (the price you'd buy at or below).
+function EntryEditor({ target, onSave }) {
+  const [v, setV] = useState(target != null ? String(target) : '');
+  return (
+    <div className="flex items-center gap-2 mt-2 text-xs">
+      <span className="text-gray-500">Entry at/below $</span>
+      <input value={v} onChange={e => setV(e.target.value)} inputMode="decimal" placeholder="none"
+        className="w-24 bg-gray-800 border border-gray-700 rounded px-2 py-1 font-mono text-white focus:outline-none focus:ring-1 focus:ring-indigo-500" />
+      <button onClick={() => onSave(v)} className="px-2.5 py-1 rounded bg-gray-800 text-gray-300">Save</button>
+      {target != null && <button onClick={() => onSave('')} className="px-2.5 py-1 rounded bg-gray-800 text-red-400">Clear</button>}
+    </div>
+  );
+}
+
 function WatchTab() {
   const [data, setData]       = useState(null);
   const [err, setErr]         = useState('');
@@ -2405,6 +2419,19 @@ function WatchTab() {
     await fetch(`${API}/config`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...current, quickWatch: next }),
+    });
+    load();
+  }
+
+  // Entry level (buy-below price) per symbol; empty/0 clears it.
+  async function saveTarget(sym, value) {
+    const v = parseFloat(value);
+    const current = await fetch(`${API}/config`).then(r => r.json());
+    const targets = { ...(current.watchTargets || {}) };
+    if (v > 0) targets[sym] = v; else delete targets[sym];
+    await fetch(`${API}/config`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...current, watchTargets: targets }),
     });
     load();
   }
@@ -2470,6 +2497,8 @@ function WatchTab() {
           {g.syms.map(sym => {
             const q = data.quotes[sym], held = data.held[sym] || [], er = daysUntil(data.earnings[sym]);
             const up = (q?.changePct ?? 0) >= 0, isOpen = open === sym;
+            const tgt = data.targets?.[sym], atEntry = tgt != null && q && q.last <= tgt;
+            const vsTgt = tgt != null && q ? (q.last / tgt - 1) * 100 : null;
             return (
               <div key={sym}>
                 <button onClick={() => setOpen(isOpen ? null : sym)} className="w-full text-left px-4 py-3 active:bg-gray-800">
@@ -2477,6 +2506,7 @@ function WatchTab() {
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="text-lg font-bold text-white">{sym}</span>
+                        {atEntry && <span className="text-[11px] font-semibold text-green-300 bg-green-950 rounded px-1.5">AT ENTRY</span>}
                         {er != null && er >= 0 && er <= 14 && (
                           <span className="text-[11px] font-semibold text-yellow-300 bg-yellow-950 rounded px-1.5" title={`Earnings ${data.earnings[sym]}`}>ER {er === 0 ? 'today' : `${er}d`}</span>)}
                       </div>
@@ -2492,6 +2522,9 @@ function WatchTab() {
                   {q && q.low != null && q.high != null && (
                     <div className="mt-1 text-[11px] font-mono text-gray-500">day {q.low.toFixed(2)} – {q.high.toFixed(2)}
                       {data.sectors?.[sym]?.industry && <span className="font-sans text-gray-600"> · {data.sectors[sym].industry}</span>}</div>)}
+                  {vsTgt != null && (
+                    <div className={`mt-0.5 text-[11px] font-mono ${atEntry ? 'text-green-400' : Math.abs(vsTgt) <= 3 ? 'text-yellow-300' : 'text-gray-500'}`}>
+                      entry {tgt.toFixed(2)} · {atEntry ? `${Math.abs(vsTgt).toFixed(1)}% below` : `${vsTgt.toFixed(1)}% above`}</div>)}
                   <RangeBar q={q} />
                 </button>
                 {isOpen && (
@@ -2513,6 +2546,7 @@ function WatchTab() {
                       <a href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(sym)}`} target="_blank" rel="noopener noreferrer"
                         className="text-[11px] text-indigo-300 underline">Open in TradingView ↗</a>
                     </div>
+                    <EntryEditor key={sym + (tgt ?? '')} target={tgt} onSave={v => saveTarget(sym, v).catch(() => {})} />
                     <FundCard sym={sym} />
                   </div>)}
               </div>);

@@ -148,5 +148,6 @@ def get_watch(cfg: dict) -> dict:
     return {
         "symbols": symbols, "quotes": quotes, "earnings": earnings, "held": _held(cfg),
         "sectors": _sectors(symbols),
+        "targets": {s: t for s, t in (cfg.get("watchTargets") or {}).items() if s in symbols},
         "source": source, "schwabError": err, "asOf": int(time.time()),
     }
