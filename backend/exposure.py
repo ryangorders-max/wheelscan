@@ -4,7 +4,7 @@ collateral to short puts, by name, sector and quality grade.
 
 Covered calls add no capital (the shares already count). Percentages are of
 capital deployed in WheelScan's positions, not of the whole account (idle
-cash isn't known here). Shares come from the Positions tab, puts from the
+cash isn't known here). Shares come from Schwab plus the Positions tab, puts from the
 roll tool's open options (Schwab + manual), sectors from the watchlist's
 cache, grades from the quality cache.
 """

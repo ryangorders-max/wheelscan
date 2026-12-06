@@ -14,7 +14,8 @@ from data import scan_watchlist, get_stock_info, get_heatmap, score_results, rec
 import council
 from quality import attach_quality
 from rolls import get_rolls
-from watch import get_watch
+from watch import get_watch, default_symbols
+import positions
 from fundamentals import get_fundamentals
 from exposure import get_exposure
 import schwab_source
@@ -194,8 +195,8 @@ def put_config(config: Config):
 
 
 def _symbols(cfg: dict) -> list[str]:
-    """Extract plain symbol strings from watchlist (which may be dicts)."""
-    return [w["symbol"] if isinstance(w, dict) else w for w in cfg.get("watchlist", [])]
+    """What the Screener scans: the phone Watchlist plus everything held."""
+    return positions.scan_symbols(cfg, default_symbols)
 
 
 @app.get("/scan")
@@ -276,7 +277,7 @@ def rolls(req: RollRequest):
 @app.get("/exposure")
 def exposure():
     """Capital by name, sector and quality grade: shares at market + put collateral."""
-    return get_exposure(read_config(), QUALITY_PATH)
+    return get_exposure(positions.with_positions(read_config()), QUALITY_PATH)
 
 
 @app.get("/fundamentals/{symbol}")
@@ -288,7 +289,7 @@ def fundamentals(symbol: str):
 @app.get("/watch")
 def watch():
     """Quick watchlist: live quotes + earnings + what you hold, for the phone view."""
-    return get_watch(read_config())
+    return get_watch(positions.with_positions(read_config()))
 
 
 @app.get("/open-options")
@@ -302,10 +303,17 @@ def open_options():
     return {"saved": cfg.get("openOptions", []), "schwab": schwab, "schwabError": err}
 
 
+@app.get("/positions/shares")
+def share_positions():
+    """Long stock held in the Schwab account: {positions: {SYM: {shares, costBasis}}, error}."""
+    data, err = positions.schwab_shares()
+    return {"positions": data, "error": err}
+
+
 @app.get("/covered-calls")
 def covered_calls_board():
     """Covered-call board for every position with a cost basis and shares."""
-    cfg = read_config()
+    cfg = positions.with_positions(read_config())
     return scan_covered_calls(cfg["watchlist"], cfg)
 
 

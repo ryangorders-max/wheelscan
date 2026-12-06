@@ -40,6 +40,29 @@ const fmt = {
   num:    v => v != null ? String(v) : '—',
 };
 
+// Last trade + today's volume + market width under a premium. The mid is only
+// a fair price when people are trading near it: a 40% spread with no prints
+// today means the mid is a guess, so say so.
+function tradeLine(c) {
+  if (!c) return null;
+  const parts = [];
+  if (c.bid > 0 && c.ask > 0) parts.push(`${fmt.dollar(c.bid)}–${fmt.dollar(c.ask)}`);
+  parts.push(c.last != null ? `last ${fmt.dollar(c.last)}` : 'no last');
+  if (c.volume != null) parts.push(`vol ${c.volume}`);
+  return parts.join(' · ');
+}
+
+function LiquidityTag({ c }) {
+  if (!c) return null;
+  if (c.volume === 0 && c.wideSpread)
+    return <span className="ml-1 text-[10px] px-1 rounded bg-red-900/60 text-red-300" title={`No trades today and a ${c.spreadPct}% wide market: the mid is not a real price`}>no trades · wide</span>;
+  if (c.volume === 0)
+    return <span className="ml-1 text-[10px] px-1 rounded bg-orange-900/60 text-orange-300" title="Nothing traded at this strike today">no trades</span>;
+  if (c.wideSpread)
+    return <span className="ml-1 text-[10px] px-1 rounded bg-orange-900/60 text-orange-300" title={`Bid-ask spread is ${c.spreadPct}% of the mid: expect to fill well below it`}>wide {Math.round(c.spreadPct)}%</span>;
+  return null;
+}
+
 function chevron(dir) { return dir === 'asc' ? ' ▲' : ' ▼'; }
 
 function formatExp(exp) {
@@ -108,6 +131,8 @@ function ContractCard({ result, onClose }) {
               {[
                 ['Strike', fmt.dollar(c.strike)], ['Expiration', c.expiration ?? '—'],
                 ['DTE', fmt.num(c.dte)],          ['Premium', fmt.dollar(c.mid)],
+                ['Last / vol today', `${fmt.dollar(c.last)} / ${fmt.num(c.volume)}`],
+                ['Bid–ask', c.bid > 0 && c.ask > 0 ? `${fmt.dollar(c.bid)}–${fmt.dollar(c.ask)}${c.spreadPct != null ? ` (${Math.round(c.spreadPct)}%)` : ''}` : '—'],
                 ['Collateral', fmt.collat(c.collateralRequired)],
                 ['ROC', fmt.pct2(c.roc)],          ['Ann ROC', fmt.pct1(c.rocAnnualized)],
                 ['IV', fmt.pct1(c.impliedVolatility)],
@@ -172,6 +197,8 @@ function CoveredCallCard({ result, onClose }) {
               {[
                 ['Strike', fmt.dollar(c.strike)], ['Expiration', c.expiration ?? '—'],
                 ['DTE', fmt.num(c.dte)],          ['Premium', fmt.dollar(c.mid)],
+                ['Last / vol today', `${fmt.dollar(c.last)} / ${fmt.num(c.volume)}`],
+                ['Bid–ask', c.bid > 0 && c.ask > 0 ? `${fmt.dollar(c.bid)}–${fmt.dollar(c.ask)}${c.spreadPct != null ? ` (${Math.round(c.spreadPct)}%)` : ''}` : '—'],
                 ['Premium Total', fmt.dollar(c.premiumTotal)],
                 ['ROC (on basis)', fmt.pct2(c.roc)], ['Ann ROC', fmt.pct1(c.rocAnnualized)],
                 ['If Called', fmt.pct2(c.totalReturnIfCalledPct)],
@@ -228,6 +255,9 @@ const DETAIL_FIELDS = [
   { key: 'impliedVolatility',label: 'IV',         render: c => fmt.pct1(c.impliedVolatility)   },
   { key: 'collateralRequired',label:'Collateral', render: c => fmt.collat(c.collateralRequired)},
   { key: 'delta',            label: 'Delta',      render: c => c.delta != null ? c.delta.toFixed(3) : '—' },
+  { key: 'last',             label: 'Last',       render: c => fmt.dollar(c.last)              },
+  { key: 'volume',           label: 'Vol today',  render: c => fmt.num(c.volume)               },
+  { key: 'spreadPct',        label: 'Spread',     render: c => fmt.pct1(c.spreadPct)           },
 ];
 
 const CC_DETAIL_FIELDS = [
@@ -238,6 +268,9 @@ const CC_DETAIL_FIELDS = [
   { key: 'totalReturnIfCalledPct', label: 'If Called',   render: c => fmt.pct2(c.totalReturnIfCalledPct) },
   { key: 'impliedVolatility',      label: 'IV',          render: c => fmt.pct1(c.impliedVolatility)},
   { key: 'delta',                  label: 'Delta',       render: c => c.delta != null ? c.delta.toFixed(3) : '—' },
+  { key: 'last',                   label: 'Last',        render: c => fmt.dollar(c.last)           },
+  { key: 'volume',                 label: 'Vol today',   render: c => fmt.num(c.volume)            },
+  { key: 'spreadPct',              label: 'Spread',      render: c => fmt.pct1(c.spreadPct)        },
 ];
 
 // for the comparison summary: higher = better for all four
@@ -1224,8 +1257,10 @@ function ScreenerTab({ minROC, collateralFloor, collateralCap, minPremium, hideE
     const c = r.contract;
     if (!c) return true;
     if ((c.roc ?? 0) < minROC) return false;
+    // The cap only flags (row dimmed, ⚠️); hiding names over it made the
+    // higher-priced ones vanish without a trace. The floor still filters.
     const coll = c.collateralRequired ?? 0;
-    if (coll < collateralFloor || coll > collateralCap) return false;
+    if (coll < collateralFloor) return false;
     if ((c.mid ?? 0) * 100 < minPremium) return false;
     if (hideEarnings && c.earningsInWindow) return false;
     // unknown grade (not fetched yet, or a fund) is never hidden
@@ -1233,6 +1268,8 @@ function ScreenerTab({ minROC, collateralFloor, collateralCap, minPremium, hideE
     return true;
   }
   const hiddenCount = rows.filter(r => !passesFilters(r)).length;
+  const overCap = c => (c?.collateralRequired ?? 0) > collateralCap;
+  const overCapCount = rows.filter(r => !r.error && passesFilters(r) && overCap(r.contract)).length;
 
   const sorted = [...rows]
     .filter(passesFilters)
@@ -1320,7 +1357,7 @@ function ScreenerTab({ minROC, collateralFloor, collateralCap, minPremium, hideE
                   );
 
                   const c           = row.contract;
-                  const exceedsCap   = c?.exceedsCollateralCap;
+                  const exceedsCap   = overCap(c);
                   const earningsWarn = c?.earningsInWindow;
                   const ep = earningsProximity(row.earningsDate, c?.expiration, earningsWarn);
                   const rowBg = isExpanded
@@ -1333,7 +1370,7 @@ function ScreenerTab({ minROC, collateralFloor, collateralCap, minPremium, hideE
                     <React.Fragment key={row.symbol}>
                       <tr
                         onClick={() => handleRowClick(row.symbol)}
-                        className={`border-b border-gray-900 cursor-pointer hover:bg-indigo-950/30 transition-colors ${rowBg}`}
+                        className={`border-b border-gray-900 cursor-pointer hover:bg-indigo-950/30 transition-colors ${rowBg} ${exceedsCap && !isExpanded ? 'opacity-60' : ''}`}
                       >
                         {/* Symbol — chevron indicates open */}
                         <td className="px-3 py-2 font-mono font-bold text-white whitespace-nowrap">
@@ -1355,7 +1392,10 @@ function ScreenerTab({ minROC, collateralFloor, collateralCap, minPremium, hideE
                         <td className="px-3 py-2 font-mono text-gray-400 text-xs">{c?.expiration ?? '—'}</td>
                         <td className="px-3 py-2 font-mono text-gray-400">{fmt.num(c?.dte)}</td>
                         <td className="px-3 py-2 font-mono text-gray-300">{c ? fmt.collat(c.collateralRequired) : '—'}</td>
-                        <td className="px-3 py-2 font-mono text-green-400">{c ? fmt.dollar(c.mid) : '—'}</td>
+                        <td className="px-3 py-2 font-mono text-green-400 whitespace-nowrap" title={c ? tradeLine(c) : undefined}>
+                          {c ? fmt.dollar(c.mid) : '—'}<LiquidityTag c={c} />
+                          {c && <div className="text-[10px] text-gray-500 font-normal">{c.last != null ? `last ${fmt.dollar(c.last)}` : 'no last'} · vol {c.volume ?? '—'}</div>}
+                        </td>
                         <td className="px-3 py-2 font-mono font-semibold text-indigo-300">{c ? fmt.pct2(c.roc) : '—'}</td>
                         <td className="px-3 py-2 font-mono text-indigo-200">{c ? fmt.pct1(c.rocAnnualized) : '—'}</td>
                         <td className="px-3 py-2 font-mono text-gray-300"
@@ -1406,6 +1446,7 @@ function ScreenerTab({ minROC, collateralFloor, collateralCap, minPremium, hideE
             <div className="mt-3 text-xs text-gray-600">
               {sorted.filter(r => !r.error).length} symbols ·{' '}
               {sorted.filter(r => !r.error && r.contract).length} with contracts ·{' '}
+              {overCapCount} over your ${collateralCap.toLocaleString()} cap (dimmed, ⚠️) ·{' '}
               {hiddenCount} hidden by filters · hover a score to see what drove it
             </div>
           </>
@@ -1885,7 +1926,9 @@ function CoveredCallBoard({ positionCount }) {
           <span className="text-indigo-300">{fmt.pct2(c.roc)}</span>
           {c.delta != null && <span className="text-gray-500"> · Δ{Math.abs(c.delta).toFixed(2)}</span>}
           {c.lowOpenInterest && <span className="ml-1 text-orange-400" title="Open interest below your minimum">low OI</span>}
+          <LiquidityTag c={c} />
         </div>
+        <div className="font-mono text-[10px] text-gray-500">{tradeLine(c)}</div>
         {showCalled && (
           <div className={`font-mono text-xs ${calledPnl < 0 ? 'text-red-400' : 'text-gray-400'}`}>
             if called: {Math.abs(calledPnl) < 0.5 ? 'breakeven' : `${calledPnl < 0 ? '−' : '+'}$${Math.abs(calledPnl).toFixed(0)}/lot`}
@@ -1972,6 +2015,8 @@ function PositionsTab() {
   const [allowBelowBasis, setAllowBelowBasis] = useState({});   // per-symbol toggle
   const [ccHeatmapSym,    setCcHeatmapSym]    = useState(null); // symbol currently showing the CC heatmap
   const [ccCouncilSym,    setCcCouncilSym]    = useState(null); // symbol with the covered-call council open
+  const [schwabPos,       setSchwabPos]       = useState({});   // {SYM: {shares, costBasis}} live from Schwab
+  const [schwabErr,       setSchwabErr]       = useState(null);
   const inputRef = useRef(null);
 
   useEffect(() => {
@@ -1979,7 +2024,33 @@ function PositionsTab() {
       .then(r => r.json())
       .then(cfg => setWatchlist((cfg.watchlist ?? []).map(normaliseItem)))
       .catch(() => {});
+    fetch(`${API}/positions/shares`)
+      .then(r => r.ok ? r.json() : { positions: {}, error: `HTTP ${r.status}` })
+      .then(d => { setSchwabPos(d.positions || {}); setSchwabErr(d.error || null); })
+      .catch(e => setSchwabErr(e.message));
   }, []);
+
+  // What's shown: the saved list with Schwab's share counts laid over it, plus
+  // any Schwab holding not on it yet. Schwab's count wins; a typed cost basis
+  // wins over Schwab's average (it may be net of premiums). Never saved back —
+  // only notes/basis/condition edits are.
+  const view = React.useMemo(() => {
+    const saved = new Set(watchlist.map(w => w.symbol));
+    const merged = watchlist.map(w => {
+      const p = schwabPos[w.symbol];
+      return p
+        ? { ...w, shares: p.shares, costBasis: w.costBasis || p.costBasis, schwabCostBasis: p.costBasis, fromSchwab: true, saved: true }
+        : { ...w, saved: true };
+    });
+    Object.keys(schwabPos).sort().forEach(sym => {
+      if (saved.has(sym)) return;
+      const p = schwabPos[sym];
+      merged.push({ symbol: sym, entryCondition: 'Any', notes: '', costBasis: p.costBasis, shares: p.shares,
+                    schwabCostBasis: p.costBasis, fromSchwab: true, saved: false });
+    });
+    const held = w => (w.shares ?? 0) > 0;
+    return [...merged.filter(held), ...merged.filter(w => !held(w))];
+  }, [watchlist, schwabPos]);
 
   async function persistWatchlist(next) {
     const current = await fetch(`${API}/config`).then(r => r.json());
@@ -2020,7 +2091,9 @@ function PositionsTab() {
   }
 
   function handleChipUpdate(sym, patch) {
-    const next = watchlist.map(w => w.symbol === sym ? { ...w, ...patch } : w);
+    const next = watchlist.some(w => w.symbol === sym)
+      ? watchlist.map(w => w.symbol === sym ? { ...w, ...patch } : w)
+      : [...watchlist, { symbol: sym, entryCondition: 'Any', notes: '', costBasis: null, shares: null, ...patch }];
     setWatchlist(next);
     persistWatchlist(next).catch(() => {});
   }
@@ -2059,11 +2132,12 @@ function PositionsTab() {
   return (
     <div className={`flex-1 overflow-auto px-6 py-6 ${ccCouncilSym ? 'max-w-6xl' : 'max-w-4xl'}`}>
       <h2 className="text-sm font-semibold text-gray-300 mb-1">Positions</h2>
-      <p className="text-xs text-gray-600 mb-1">Changes save immediately. The Screener uses this list on next scan. Add a cost basis and share count to run a covered-call scan.</p>
+      <p className="text-xs text-gray-600 mb-1">Shares in your Schwab account load automatically (tagged Schwab). Type in shares held anywhere else. A cost basis you type wins over Schwab's average cost. The Screener scans your Watchlist plus everything held here.</p>
+      {schwabErr && <p className="text-xs text-yellow-500 mb-1">Couldn't reach Schwab for share positions ({schwabErr}), so typed share counts are shown.</p>}
       <p className="text-xs text-gray-700 mb-5">Positions persist across redeploys as long as a Railway volume is attached to this service. Without one, edits still live in the running container and reset to <code className="text-gray-600">config.default.json</code> on the next deploy.</p>
 
       <ExposureBoard />
-      <CoveredCallBoard positionCount={watchlist.filter(w => w.costBasis && (w.shares ?? 0) >= 100).length} />
+      <CoveredCallBoard positionCount={view.filter(w => w.costBasis && (w.shares ?? 0) >= 100).length} />
       <RollBoard />
 
       {/* ── add input ── */}
@@ -2086,12 +2160,13 @@ function PositionsTab() {
       {inputErr && <p className="text-red-400 text-xs mb-3">{inputErr}</p>}
 
       {/* ── chips ── */}
-      {watchlist.length === 0 ? (
+      {view.length === 0 ? (
         <p className="text-gray-600 text-sm mt-4">No symbols yet.</p>
       ) : (
         <div className="flex flex-col gap-2 mt-4">
-          {watchlist.map(item => {
-            const { symbol: sym, entryCondition, notes, costBasis, shares } = item;
+          {view.map(item => {
+            const { symbol: sym, entryCondition, notes, costBasis, shares, fromSchwab, schwabCostBasis } = item;
+            const typedBasis  = watchlist.find(w => w.symbol === sym)?.costBasis ?? null;
             const isExpanded  = expandedSym === sym;
             const hasInfo     = (entryCondition && entryCondition !== 'Any') || notes || costBasis;
             const hasPosition = costBasis && shares;
@@ -2114,6 +2189,9 @@ function PositionsTab() {
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-900/60 text-emerald-300">
                         {shares}sh @ {fmt.dollar(costBasis)}
                       </span>
+                    )}
+                    {fromSchwab && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-900/60 text-sky-300" title="Share count read live from your Schwab account">Schwab</span>
                     )}
                     {!isExpanded && hasInfo && (
                       <span className="text-[10px] text-gray-500 truncate flex items-center gap-1">
@@ -2161,12 +2239,16 @@ function PositionsTab() {
                     className="ml-2 px-2 py-0.5 text-xs rounded-full bg-indigo-800 hover:bg-indigo-600 text-indigo-200 disabled:opacity-40 transition-colors">
                     {scanResults[sym] === 'loading' ? '…' : '▶'}
                   </button>
-                  <button
-                    onClick={e => { e.stopPropagation(); handleRemove(sym); }}
-                    title={`Remove ${sym}`}
-                    className="w-5 h-5 flex items-center justify-center rounded-full text-gray-500 hover:bg-red-900/60 hover:text-red-400 transition-colors text-xs">
-                    ×
-                  </button>
+                  {fromSchwab ? (
+                    <span className="w-5 h-5" title="Held at Schwab: it leaves this list when you sell it" />
+                  ) : (
+                    <button
+                      onClick={e => { e.stopPropagation(); handleRemove(sym); }}
+                      title={`Remove ${sym}`}
+                      className="w-5 h-5 flex items-center justify-center rounded-full text-gray-500 hover:bg-red-900/60 hover:text-red-400 transition-colors text-xs">
+                      ×
+                    </button>
+                  )}
                 </div>
 
                 {/* expanded fields */}
@@ -2186,20 +2268,24 @@ function PositionsTab() {
                       <label className="text-[10px] uppercase tracking-wide text-gray-500">Cost Basis ($/sh)</label>
                       <input
                         type="number" step="0.01" min="0"
-                        value={costBasis ?? ''}
+                        value={(fromSchwab ? typedBasis : costBasis) ?? ''}
                         onChange={e => handleChipUpdate(sym, { costBasis: e.target.value === '' ? null : Number(e.target.value) })}
-                        placeholder="e.g. 81.15"
+                        placeholder={fromSchwab && schwabCostBasis ? `Schwab ${schwabCostBasis}` : 'e.g. 81.15'}
                         className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-gray-100 placeholder-gray-600 focus:outline-none focus:ring-1 focus:ring-indigo-500 w-24"
                       />
                     </div>
+                    {fromSchwab && typedBasis != null && schwabCostBasis != null && Math.abs(typedBasis - schwabCostBasis) >= 0.01 && (
+                      <span className="text-[10px] text-gray-500 pb-1.5" title="Clear your typed basis to use Schwab's">Schwab avg {fmt.dollar(schwabCostBasis)}</span>
+                    )}
                     <div className="flex flex-col gap-1">
-                      <label className="text-[10px] uppercase tracking-wide text-gray-500">Shares</label>
+                      <label className="text-[10px] uppercase tracking-wide text-gray-500">Shares{fromSchwab ? ' (Schwab)' : ''}</label>
                       <input
+                        disabled={fromSchwab}
                         type="number" step="1" min="0"
                         value={shares ?? ''}
                         onChange={e => handleChipUpdate(sym, { shares: e.target.value === '' ? null : Number(e.target.value) })}
                         placeholder="100"
-                        className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-gray-100 placeholder-gray-600 focus:outline-none focus:ring-1 focus:ring-indigo-500 w-20"
+                        className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-gray-100 placeholder-gray-600 focus:outline-none focus:ring-1 focus:ring-indigo-500 w-20 disabled:opacity-60"
                       />
                     </div>
                     {hasPosition && (
@@ -2255,7 +2341,7 @@ function PositionsTab() {
 
       {/* scan result cards */}
       <div className="mt-3">
-        {watchlist
+        {view
           .filter(w => scanResults[w.symbol] && scanResults[w.symbol] !== 'loading')
           .map(w => (
             <ContractCard
@@ -2264,7 +2350,7 @@ function PositionsTab() {
               onClose={() => setScanResults(prev => { const c = { ...prev }; delete c[w.symbol]; return c; })}
             />
           ))}
-        {watchlist
+        {view
           .filter(w => ccResults[w.symbol])
           .map(w => (
             <CoveredCallCard
@@ -2662,10 +2748,10 @@ function MainApp() {
             <div className="flex justify-between text-[10px] text-gray-600"><span>$0</span><span>$10k</span></div>
           </div>
 
-          {/* collateral cap — filter only, not scored */}
+          {/* collateral cap — flags rows over it, never hides them */}
           <div className="flex flex-col gap-1 min-w-[180px]">
-            <label className="text-xs text-gray-400">
-              Collateral Cap <span className="ml-1 font-mono text-indigo-300">${collateralCap.toLocaleString()}</span>
+            <label className="text-xs text-gray-400" title="Puts needing more collateral than this are dimmed with ⚠️, not hidden">
+              Collateral Cap (flag) <span className="ml-1 font-mono text-indigo-300">${collateralCap.toLocaleString()}</span>
             </label>
             <input type="range" min={2000} max={60000} step={500} value={collateralCap}
               onChange={e => { const v = Math.max(Number(e.target.value), collateralFloor); setCollateralCap(v); saveConfig({ collateralCap: v }).catch(() => {}); }}

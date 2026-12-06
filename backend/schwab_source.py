@@ -76,6 +76,10 @@ def _chain_by_expiration(symbol: str, exp_map_key: str) -> dict[str, pd.DataFram
                     "openInterest": c.get("openInterest") or 0,
                     "impliedVolatility": (iv_raw / 100.0) if iv_raw and iv_raw > 0 else None,
                     "delta": c.get("delta"),
+                    # last actual trade and today's contracts traded, so a
+                    # wide market with nothing printed today can be flagged
+                    "last": c.get("last") or 0.0,
+                    "volume": c.get("totalVolume") or 0,
                 })
 
     if not rows_by_exp:
@@ -114,13 +118,25 @@ def _parse_occ(sym: str) -> Optional[dict]:
     }
 
 
+def _position_rows(data) -> list[dict]:
+    """Every position row from the proxy's /positions, whether it returns one
+    account ({securitiesAccount: ...}) or a list of them."""
+    accts = data if isinstance(data, list) else [data]
+    rows = []
+    for a in accts:
+        if not isinstance(a, dict):
+            continue
+        acct = a.get("securitiesAccount", a)
+        rows.extend(acct.get("positions", []) or [])
+    return rows
+
+
 def get_option_positions() -> list[dict]:
     """Open SHORT option positions in the linked Schwab account, via the proxy's
     /positions. [{symbol, putCall, strike, expiration, qty, openPremium, broker}]"""
     data = _get("/positions")
-    acct = data.get("securitiesAccount", data) if isinstance(data, dict) else {}
     out = []
-    for p in acct.get("positions", []) or []:
+    for p in _position_rows(data):
         inst = p.get("instrument") or {}
         if inst.get("assetType") != "OPTION":
             continue
@@ -138,6 +154,30 @@ def get_option_positions() -> list[dict]:
             "openPremium": round(_num(p.get("averagePrice")), 2) or None,
             "broker": "Schwab",
         })
+    return out
+
+
+def get_share_positions() -> dict[str, dict]:
+    """Long stock and ETF positions in the linked Schwab account:
+    {SYM: {shares, costBasis}}. costBasis is Schwab's average cost per share."""
+    data = _get("/positions")
+    out: dict[str, dict] = {}
+    for p in _position_rows(data):
+        inst = p.get("instrument") or {}
+        if inst.get("assetType") not in ("EQUITY", "COLLECTIVE_INVESTMENT"):
+            continue
+        qty = int(_num(p.get("longQuantity")))
+        sym = (inst.get("symbol") or "").upper()
+        if qty <= 0 or not sym:
+            continue
+        basis = _num(p.get("taxLotAverageLongPrice")) or _num(p.get("averageLongPrice")) or _num(p.get("averagePrice"))
+        prev = out.get(sym)
+        if prev:   # same name in two accounts: add shares, weight the basis
+            tot = prev["shares"] + qty
+            b = ((prev["costBasis"] or 0) * prev["shares"] + basis * qty) / tot if basis and prev["costBasis"] else (prev["costBasis"] or basis)
+            out[sym] = {"shares": tot, "costBasis": round(b, 2) if b else None}
+        else:
+            out[sym] = {"shares": qty, "costBasis": round(basis, 2) if basis else None}
     return out
 
 

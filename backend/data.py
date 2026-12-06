@@ -93,6 +93,35 @@ def _row_mid(row, bid: float, ask: float) -> tuple[float, bool]:
         return round(last, 4), True
     return round((bid + ask) / 2, 4), False
 
+WIDE_SPREAD_PCT = 25.0   # bid-ask gap above this share of the mid = "wide"
+
+
+def _liquidity(row, bid: float, ask: float, mid: float) -> dict:
+    """Last trade, today's volume and how wide the market is, for one chain
+    row. The mid on a strike with a 40% spread and nothing printed today is a
+    guess, not a price you'll get; these let the picker skip those and the UI
+    say so. Schwab rows carry "last"/"volume"; yfinance's are lastPrice/volume."""
+    last = _safe_float(row.get("last")) if "last" in row else _safe_float(row.get("lastPrice"))
+    volume = _safe_int(row.get("volume"))
+    spread = round((ask - bid) / mid * 100, 1) if (bid > 0 and ask > 0 and mid > 0) else None
+    return {
+        "last": round(last, 2) if last > 0 else None,
+        "volume": volume,
+        "spreadPct": spread,
+        "untraded": volume == 0,
+        "wideSpread": spread is not None and spread > WIDE_SPREAD_PCT,
+    }
+
+
+def _liq_pen_fn(contracts: list[dict]):
+    """1 for a strike that's unlikely to fill near its mid: a wide market, or
+    no trades today. 'No trades' only counts once the chain shows any volume
+    at all, so before the open (when every strike reads 0) nothing is
+    penalised for it."""
+    active = any((c.get("volume") or 0) > 0 for c in contracts)
+    return lambda c: 1 if (c.get("wideSpread") or (active and c.get("untraded"))) else 0
+
+
 def _inv_norm(p: float) -> float:
     """
     Rational approximation of the inverse normal CDF (Abramowitz & Stegun 26.2.17).
@@ -412,6 +441,7 @@ def _fetch_symbol(symbol: str, config: dict) -> dict:
                 "earningsInWindow": earnings_in_window,
                 "openInterest": oi,
                 "impliedVolatility": round(iv * 100, 2) if iv else None,
+                **_liquidity(row, bid, ask, mid),
             })
 
     # --- pick best contract ---
@@ -428,18 +458,23 @@ def _fetch_symbol(symbol: str, config: dict) -> dict:
     def oi_pen(c):  return 1 if c.get("lowOpenInterest") else 0
     def dte_dist(c): return abs(c["dte"] - target_dte)
 
+    liq_pen = _liq_pen_fn(contracts)
+
     best = None
     if contracts:
         with_delta = [c for c in contracts if c["delta"] is not None]
         if with_delta:
-            # Key: (delta distance, OI penalty, DTE distance, -ROC)
-            # OI penalty is a soft second-place tiebreaker: prefer liquid strikes
-            # at the same delta distance before falling back to illiquid ones.
+            # Stay within +/-0.08 of the target delta first, then prefer a
+            # strike that will actually fill (tight market, traded today),
+            # then OI, then the closest delta. A tradeable 0.17 beats a 0.20
+            # with a 50% spread and no prints; a 0.35 never beats either.
             best = min(
                 with_delta,
                 key=lambda c: (
-                    abs(abs(c["delta"]) - target_delta),
+                    abs(abs(c["delta"]) - target_delta) > 0.08,
+                    liq_pen(c),
                     oi_pen(c),
+                    abs(abs(c["delta"]) - target_delta),
                     dte_dist(c),
                     -(c["roc"] or 0),
                 ),
@@ -462,7 +497,7 @@ def _fetch_symbol(symbol: str, config: dict) -> dict:
                          if 0.10 <= (price - c["strike"]) / price <= 0.25]
 
             pool = proxy if proxy else contracts
-            best = min(pool, key=lambda c: (oi_pen(c), dte_dist(c), -(c["roc"] or 0)))
+            best = min(pool, key=lambda c: (liq_pen(c), oi_pen(c), dte_dist(c), -(c["roc"] or 0)))
 
     return {**stock, "contract": best, "error": False, "dataSource": data_source, "schwabError": schwab_error}
 
@@ -620,8 +655,10 @@ def _fetch_covered_call(
                 "earningsInWindow": earnings_in_window,
                 "openInterest": oi,
                 "impliedVolatility": round(iv * 100, 2) if iv else None,
+                **_liquidity(row, bid, ask, mid),
             })
 
+    liq_pen = _liq_pen_fn(contracts)
     def oi_pen(c):   return 1 if c.get("lowOpenInterest") else 0
     def dte_dist(c): return abs(c["dte"] - target_dte)
 
@@ -636,6 +673,7 @@ def _fetch_covered_call(
             # 0.20, but a liquid 0.40 never beats an illiquid 0.20.
             key=lambda c: (
                 abs((c["delta"] or target_delta) - target_delta) > 0.08,
+                liq_pen(c),
                 oi_pen(c),
                 abs((c["delta"] or target_delta) - target_delta),
                 dte_dist(c),
@@ -649,7 +687,8 @@ def _fetch_covered_call(
     # out-of-the-money only: an ITM call "breaks even" on paper but is just
     # selling the shares now
     def _breakeven_ok(c): return c["strike"] + c["mid"] >= cost_basis and (not price or c["strike"] >= price)
-    at_basis = [c for c in contracts if _breakeven_ok(c) and not c["lowOpenInterest"]] \
+    at_basis = [c for c in contracts if _breakeven_ok(c) and not c["lowOpenInterest"] and not liq_pen(c)] \
+        or [c for c in contracts if _breakeven_ok(c) and not c["lowOpenInterest"]] \
         or [c for c in contracts if _breakeven_ok(c)]
     best_at_basis = max(at_basis, key=lambda c: (c["roc"] or 0)) if at_basis else None
 
