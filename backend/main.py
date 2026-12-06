@@ -91,6 +91,7 @@ class WatchlistItem(BaseModel):
     notes:          str = ""
     costBasis:      Optional[float] = None
     shares:         Optional[int] = None
+    targetDelta:    Optional[float] = None   # covered calls only; None = the global targetDelta
 
 
 class OpenOption(BaseModel):
@@ -136,7 +137,7 @@ def _normalize_watchlist(raw: list) -> list[dict]:
     out = []
     for item in raw:
         if isinstance(item, str):
-            out.append({"symbol": item, "entryCondition": "Any", "notes": "", "costBasis": None, "shares": None})
+            out.append({"symbol": item, "entryCondition": "Any", "notes": "", "costBasis": None, "shares": None, "targetDelta": None})
         else:
             out.append({
                 "symbol":         item.get("symbol", ""),
@@ -144,6 +145,7 @@ def _normalize_watchlist(raw: list) -> list[dict]:
                 "notes":          item.get("notes", ""),
                 "costBasis":      item.get("costBasis"),
                 "shares":         item.get("shares"),
+                "targetDelta":    item.get("targetDelta"),
             })
     return out
 
@@ -235,6 +237,7 @@ class CoveredCallRequest(BaseModel):
     costBasis:       float
     shares:          int
     allowBelowBasis: bool = False
+    targetDelta:     Optional[float] = None   # overrides the global target for this call
 
 
 @app.post("/covered-call/{symbol}")
@@ -244,6 +247,8 @@ def covered_call(symbol: str, req: CoveredCallRequest):
     costBasis = effective per-share cost (strike minus prior premium if assigned from CSP).
     """
     cfg = read_config()
+    if req.targetDelta:
+        cfg = {**cfg, "targetDelta": req.targetDelta}
     return get_covered_call(
         symbol.upper(),
         req.costBasis,

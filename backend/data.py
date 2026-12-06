@@ -726,15 +726,21 @@ def scan_covered_calls(positions: list[dict], config: dict, max_workers: int = 4
     config = {**config, "dteLow": lo, "dteHigh": hi,
               "targetDTE": min(max(int(config.get("targetDTE", (lo + hi) // 2)), lo), hi)}
     out: list[dict] = [None] * len(held)  # type: ignore
+
+    def _cfg(p):   # a position can carry its own target delta (e.g. 0.15 on a long hold)
+        td = p.get("targetDelta")
+        return {**config, "targetDelta": float(td)} if td else config
+
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         futs = {
-            ex.submit(_fetch_covered_call, p["symbol"], float(p["costBasis"]), int(p["shares"]), config, True): i
+            ex.submit(_fetch_covered_call, p["symbol"], float(p["costBasis"]), int(p["shares"]), _cfg(p), True): i
             for i, p in enumerate(held)
         }
         for f, i in futs.items():
             sym = held[i]["symbol"]
             try:
-                out[i] = f.result(timeout=SYMBOL_TIMEOUT * 2)
+                out[i] = {**f.result(timeout=SYMBOL_TIMEOUT * 2), "targetDelta": _cfg(held[i])["targetDelta"],
+                          "deltaOverride": bool(held[i].get("targetDelta"))}
             except FuturesTimeout:
                 out[i] = {"symbol": sym, "contract": None, "error": "timeout"}
             except Exception as e:

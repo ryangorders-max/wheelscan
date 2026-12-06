@@ -1977,6 +1977,7 @@ function CoveredCallBoard({ positionCount }) {
               {rows.map(r => (
                 <tr key={r.symbol} className="border-b border-gray-800 align-top">
                   <td className="py-2 pr-3 font-bold text-white">{r.symbol}
+                    {r.deltaOverride && <div className="text-[10px] font-normal text-sky-300" title="This position's own covered-call target delta">Δ target {r.targetDelta}</div>}
                     <div className="text-xs font-normal text-gray-500">{r.shares ?? ''}{r.shares ? ' sh' : ''}</div>
                   </td>
                   {r.error ? (
@@ -2119,6 +2120,7 @@ function PositionsTab() {
           costBasis: Number(item.costBasis),
           shares: Number(item.shares),
           allowBelowBasis: !!allowBelowBasis[sym],
+          targetDelta: item.targetDelta || null,
         }),
       }).then(r => r.json());
       setCcResults(prev => ({ ...prev, [sym]: data }));
@@ -2165,7 +2167,7 @@ function PositionsTab() {
       ) : (
         <div className="flex flex-col gap-2 mt-4">
           {view.map(item => {
-            const { symbol: sym, entryCondition, notes, costBasis, shares, fromSchwab, schwabCostBasis } = item;
+            const { symbol: sym, entryCondition, notes, costBasis, shares, fromSchwab, schwabCostBasis, targetDelta } = item;
             const typedBasis  = watchlist.find(w => w.symbol === sym)?.costBasis ?? null;
             const isExpanded  = expandedSym === sym;
             const hasInfo     = (entryCondition && entryCondition !== 'Any') || notes || costBasis;
@@ -2286,6 +2288,24 @@ function PositionsTab() {
                         onChange={e => handleChipUpdate(sym, { shares: e.target.value === '' ? null : Number(e.target.value) })}
                         placeholder="100"
                         className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-gray-100 placeholder-gray-600 focus:outline-none focus:ring-1 focus:ring-indigo-500 w-20 disabled:opacity-60"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[10px] uppercase tracking-wide text-gray-500" title="Covered calls for this position aim at this delta. Blank = the global target.">CC target Δ</label>
+                      <input
+                        type="number" step="0.01" min="0.05" max="0.5"
+                        defaultValue={targetDelta ?? ''}
+                        onBlur={e => {
+                          // saved on blur, not per keystroke: "0" on the way to
+                          // "0.15" would otherwise clear the field
+                          const v = e.target.value === '' ? null : Number(e.target.value);
+                          const next = v != null && v > 0 && v < 1 ? v : null;
+                          if (next !== (targetDelta ?? null)) handleChipUpdate(sym, { targetDelta: next });
+                          if (next == null) e.target.value = '';
+                        }}
+                        onKeyDown={e => { if (e.key === 'Enter') e.target.blur(); }}
+                        placeholder="0.20"
+                        className="bg-gray-700 border border-gray-600 rounded px-2 py-1 text-xs text-gray-100 placeholder-gray-600 focus:outline-none focus:ring-1 focus:ring-indigo-500 w-16"
                       />
                     </div>
                     {hasPosition && (
