@@ -2409,26 +2409,28 @@ function rangeInfo(q) {
   return { pos, aboveLow, belowHigh, tone };
 }
 
-function RangeBar({ q }) {
+function RangeBar({ q, compact = false }) {
   const r = rangeInfo(q);
   if (!r) return null;
   const dot = { low: 'bg-green-400', high: 'bg-red-400', mid: 'bg-gray-400' }[r.tone];
   const txt = { low: 'text-green-400', high: 'text-red-400', mid: 'text-gray-500' }[r.tone];
   return (
     <div className="mt-1.5 flex items-center gap-2 text-[11px] font-mono">
-      <span className="text-gray-600">{q.low52.toFixed(2)}</span>
+      <span className={`text-gray-600 ${compact ? 'hidden sm:inline' : ''}`}>{q.low52.toFixed(2)}</span>
       <div className="relative flex-1 h-1.5 rounded-full bg-gray-800">
         <div className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full ${dot}`} style={{ left: `${r.pos * 100}%` }} />
       </div>
-      <span className="text-gray-600">{q.high52.toFixed(2)}</span>
-      <span className={`w-20 text-right ${txt}`}>{r.pos >= 0.5 ? `${r.belowHigh.toFixed(0)}% off hi` : `+${r.aboveLow.toFixed(0)}% off lo`}</span>
+      <span className={`text-gray-600 ${compact ? 'hidden sm:inline' : ''}`}>{q.high52.toFixed(2)}</span>
+      <span className={`${compact ? 'whitespace-nowrap' : 'w-20'} text-right ${txt}`}>{r.pos >= 0.5 ? `${r.belowHigh.toFixed(0)}% off hi` : `+${r.aboveLow.toFixed(0)}% off lo`}</span>
     </div>
   );
 }
 
 // Positions first, then sectors (A–Z), unknown sector last; within a group
 // your own order is kept, so ↑/↓ still works.
-function groupWatch(data) {
+// merge=true (two-column mode): one "Watching" group sorted by sector, with
+// the sector on each tile, so single-name sectors don't leave half-empty rows.
+function groupWatch(data, merge = false) {
   const held = data.symbols.filter(s => (data.held[s] || []).length);
   const rest = data.symbols.filter(s => !(data.held[s] || []).length);
   const bySector = {};
@@ -2437,11 +2439,54 @@ function groupWatch(data) {
     (bySector[sec] = bySector[sec] || []).push(s);
   }
   const names = Object.keys(bySector).sort((a, b) => (a === 'Other') - (b === 'Other') || a.localeCompare(b));
+  if (merge) {
+    const watching = names.flatMap(n => bySector[n]);
+    return [...(held.length ? [{ title: 'Your positions', syms: held }] : []),
+            ...(watching.length ? [{ title: 'Watching', syms: watching, showSector: true }] : [])];
+  }
   return [...(held.length ? [{ title: 'Your positions', syms: held }] : []), ...names.map(n => ({ title: n, syms: bySector[n] }))];
 }
 
 // Tap-to-expand fundamentals for one name (Schwab, yfinance fallback).
-function FundCard({ sym }) {
+// Consensus, analyst count, buy/hold/sell bar and the 12-month targets vs today.
+function AnalystBlock({ a, price }) {
+  if (!a) return <div className="text-[11px] text-gray-600 mt-2">No analyst coverage</div>;
+  const tone = a.mean == null ? 'text-gray-200' : a.mean < 2.5 ? 'text-green-400' : a.mean < 3.5 ? 'text-yellow-300' : 'text-red-400';
+  const s = a.split, tot = s ? s.buy + s.hold + s.sell : 0;
+  const up = a.targetMean && price ? (a.targetMean / price - 1) * 100 : null;
+  return (
+    <div className="mt-2 mb-2 text-xs">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-gray-400">Analysts</span>
+        <span>
+          <span className={`font-semibold ${tone}`}>{a.rating ?? '—'}</span>
+          {a.mean != null && <span className="text-gray-500 font-mono"> {a.mean.toFixed(1)}/5</span>}
+          {a.analysts && <span className="text-gray-500"> · {a.analysts} analysts</span>}
+        </span>
+      </div>
+      {tot > 0 && (
+        <div className="mt-1">
+          <div className="flex h-1.5 rounded overflow-hidden bg-gray-800">
+            <div className="bg-green-500" style={{ width: `${s.buy / tot * 100}%` }} />
+            <div className="bg-yellow-400" style={{ width: `${s.hold / tot * 100}%` }} />
+            <div className="bg-red-500" style={{ width: `${s.sell / tot * 100}%` }} />
+          </div>
+          <div className="text-[10px] text-gray-500 mt-0.5 font-mono">{s.buy} buy · {s.hold} hold · {s.sell} sell</div>
+        </div>)}
+      {a.targetMean != null && (
+        <div className="flex justify-between gap-2 mt-1">
+          <span className="text-gray-500">12-mo target</span>
+          <span className="font-mono text-gray-100">
+            ${a.targetMean.toFixed(2)}
+            {up != null && <span className={up >= 0 ? 'text-green-400' : 'text-red-400'}> ({up >= 0 ? '+' : ''}{up.toFixed(0)}%)</span>}
+            {a.targetLow != null && a.targetHigh != null && <span className="text-gray-500"> · {a.targetLow.toFixed(0)}–{a.targetHigh.toFixed(0)}</span>}
+          </span>
+        </div>)}
+    </div>
+  );
+}
+
+function FundCard({ sym, price }) {
   const [f, setF] = useState(null);
   useEffect(() => {
     let live = true;
@@ -2474,11 +2519,12 @@ function FundCard({ sym }) {
           <span className="text-gray-500"> — tends to move ~{f.beta.toFixed(1)}× as much as the market
             {f.beta >= 2 ? '; a given cushion protects you less here' : ''}</span>
         </div>)}
+      <AnalystBlock a={f.analyst} price={price} />
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-1 text-xs">
         {items.map(([k, v, c]) => (
           <div key={k} className="flex justify-between gap-2"><span className="text-gray-500">{k}</span><span className={`font-mono ${c}`}>{v}</span></div>))}
       </div>
-      <div className="text-[10px] text-gray-600 mt-1">Trailing 12 months · {f.source === 'schwab' ? 'Schwab' : 'Yahoo'}</div>
+      <div className="text-[10px] text-gray-600 mt-1">Trailing 12 months · {f.source === 'schwab' ? 'Schwab' : 'Yahoo'} · analyst ratings from Yahoo</div>
     </div>
   );
 }
@@ -2503,6 +2549,15 @@ function WatchTab() {
   const [input, setInput]     = useState('');
   const [open, setOpen]       = useState(null);
   const [range, setRange]     = useState('1D');
+  // 'grid' = two columns of compact tiles (all screen sizes); 'list' = one
+  // full-width row per name. Remembered per device.
+  const [layout, setLayout]   = useState(() => { try { return localStorage.getItem('watchLayout') || 'grid'; } catch { return 'grid'; } });
+  const grid = layout === 'grid';
+  function toggleLayout() {
+    const next = grid ? 'list' : 'grid';
+    setLayout(next);
+    try { localStorage.setItem('watchLayout', next); } catch { /* private mode */ }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -2576,7 +2631,7 @@ function WatchTab() {
   const asOf = data?.asOf ? new Date(data.asOf * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }) : '';
 
   return (
-    <div className="flex-1 w-full max-w-xl mx-auto px-3 py-3">
+    <div className={`flex-1 w-full ${grid ? 'max-w-4xl' : 'max-w-xl'} mx-auto px-3 py-3`}>
       <div className="flex gap-2 mb-3">
         <input value={input} onChange={e => setInput(e.target.value.toUpperCase())}
           onKeyDown={e => { if (e.key === 'Enter') add(); }}
@@ -2589,49 +2644,62 @@ function WatchTab() {
         <span>{data?.source === 'yfinance'
           ? <span className="text-orange-400">Schwab unavailable — delayed quotes (re-auth?)</span>
           : 'Schwab live'}</span>
-        <span>{err ? <span className="text-red-400">{err}</span> : asOf && `as of ${asOf}`}</span>
+        <span className="flex items-center gap-3">
+          {err ? <span className="text-red-400">{err}</span> : asOf && `as of ${asOf}`}
+          <button onClick={toggleLayout} className="px-2 py-0.5 rounded bg-gray-800 text-gray-300" title="Switch between two columns and a single list">
+            {grid ? '☰ List' : '▦ 2 columns'}</button>
+        </span>
       </div>
 
       {!data ? <p className="text-gray-500 text-sm px-1">Loading…</p>
         : data.symbols.length === 0 ? <p className="text-gray-500 text-sm px-1">Add a ticker to start.</p>
         : (
         <div className="flex flex-col gap-4">
-        {groupWatch(data).map(g => (
+        {groupWatch(data, grid).map(g => (
         <div key={g.title}>
         <div className="text-xs font-semibold uppercase tracking-wide text-gray-500 px-1 mb-1.5">{g.title} <span className="text-gray-700">{g.syms.length}</span></div>
-        <div className="flex flex-col divide-y divide-gray-800 bg-gray-900 rounded-xl border border-gray-800">
+        <div className={grid
+          ? 'grid grid-cols-2 gap-px bg-gray-800 rounded-xl border border-gray-800 overflow-hidden'
+          : 'flex flex-col divide-y divide-gray-800 bg-gray-900 rounded-xl border border-gray-800'}>
           {g.syms.map(sym => {
             const q = data.quotes[sym], held = data.held[sym] || [], er = daysUntil(data.earnings[sym]);
             const up = (q?.changePct ?? 0) >= 0, isOpen = open === sym;
             const tgt = data.targets?.[sym], atEntry = tgt != null && q && q.last <= tgt;
             const vsTgt = tgt != null && q ? (q.last / tgt - 1) * 100 : null;
             return (
-              <div key={sym}>
-                <button onClick={() => setOpen(isOpen ? null : sym)} className="w-full text-left px-4 py-3 active:bg-gray-800">
-                  <div className="flex items-center justify-between gap-3">
+              <div key={sym} className={grid ? `bg-gray-900 min-w-0 ${isOpen ? 'col-span-2' : ''}` : ''}>
+                <button onClick={() => setOpen(isOpen ? null : sym)} className={`w-full text-left active:bg-gray-800 ${grid ? 'px-3 py-2.5' : 'px-4 py-3'}`}>
+                  <div className={`flex justify-between ${grid ? 'items-start gap-2' : 'items-center gap-3'}`}>
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-lg font-bold text-white">{sym}</span>
-                        {atEntry && <span className="text-[11px] font-semibold text-green-300 bg-green-950 rounded px-1.5">AT ENTRY</span>}
+                      <div className={`flex items-center ${grid ? 'gap-1 flex-wrap' : 'gap-2'}`}>
+                        <span className={`${grid ? 'text-base' : 'text-lg'} font-bold text-white`}>{sym}</span>
+                        {atEntry && <span className="text-[11px] font-semibold text-green-300 bg-green-950 rounded px-1.5">{grid ? 'ENTRY' : 'AT ENTRY'}</span>}
                         {er != null && er >= 0 && er <= 14 && (
                           <span className="text-[11px] font-semibold text-yellow-300 bg-yellow-950 rounded px-1.5" title={`Earnings ${data.earnings[sym]}`}>ER {er === 0 ? 'today' : `${er}d`}</span>)}
                       </div>
                       {held.length > 0 && <div className="text-[11px] text-indigo-300 truncate">{held.join(' · ')}</div>}
+                      {g.showSector && data.sectors?.[sym]?.sector && <div className="text-[11px] text-gray-500 truncate">{data.sectors[sym].sector}</div>}
                     </div>
                     <div className="text-right shrink-0">
-                      <div className="text-lg font-mono font-semibold text-gray-100">{q ? q.last.toFixed(2) : '—'}</div>
-                      <div className={`text-sm font-mono font-semibold ${q ? (up ? 'text-green-400' : 'text-red-400') : 'text-gray-600'}`}>
-                        {q && q.changePct != null ? `${up ? '+' : ''}${q.change?.toFixed(2)} (${up ? '+' : ''}${q.changePct.toFixed(2)}%)` : ''}
+                      <div className={`${grid ? 'text-base' : 'text-lg'} font-mono font-semibold text-gray-100`}>{q ? q.last.toFixed(2) : '—'}</div>
+                      <div className={`${grid ? 'text-xs' : 'text-sm'} font-mono font-semibold ${q ? (up ? 'text-green-400' : 'text-red-400') : 'text-gray-600'}`}>
+                        {q && q.changePct != null
+                          ? (grid && !isOpen
+                              ? `${up ? '+' : ''}${q.changePct.toFixed(2)}%`
+                              : `${up ? '+' : ''}${q.change?.toFixed(2)} (${up ? '+' : ''}${q.changePct.toFixed(2)}%)`)
+                          : ''}
                       </div>
                     </div>
                   </div>
-                  {q && q.low != null && q.high != null && (
+                  {q && q.low != null && q.high != null && (!grid || isOpen) && (
                     <div className="mt-1 text-[11px] font-mono text-gray-500">day {q.low.toFixed(2)} – {q.high.toFixed(2)}
                       {data.sectors?.[sym]?.industry && <span className="font-sans text-gray-600"> · {data.sectors[sym].industry}</span>}</div>)}
                   {vsTgt != null && (
                     <div className={`mt-0.5 text-[11px] font-mono ${atEntry ? 'text-green-400' : Math.abs(vsTgt) <= 3 ? 'text-yellow-300' : 'text-gray-500'}`}>
-                      entry {tgt.toFixed(2)} · {atEntry ? `${Math.abs(vsTgt).toFixed(1)}% below` : `${vsTgt.toFixed(1)}% above`}</div>)}
-                  <RangeBar q={q} />
+                      {grid && !isOpen
+                        ? `entry ${atEntry ? '−' : '+'}${Math.abs(vsTgt).toFixed(1)}%`
+                        : <>entry {tgt.toFixed(2)} · {atEntry ? `${Math.abs(vsTgt).toFixed(1)}% below` : `${vsTgt.toFixed(1)}% above`}</>}</div>)}
+                  <RangeBar q={q} compact={grid && !isOpen} />
                 </button>
                 {isOpen && (
                   <div className="px-3 pb-3">
@@ -2653,7 +2721,7 @@ function WatchTab() {
                         className="text-[11px] text-indigo-300 underline">Open in TradingView ↗</a>
                     </div>
                     <EntryEditor key={sym + (tgt ?? '')} target={tgt} onSave={v => saveTarget(sym, v).catch(() => {})} />
-                    <FundCard sym={sym} />
+                    <FundCard sym={sym} price={q?.last} />
                   </div>)}
               </div>);
           })}
