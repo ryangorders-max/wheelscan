@@ -2682,10 +2682,10 @@ function WatchTab() {
                     </div>
                     <div className="text-right shrink-0">
                       <div className={`${grid ? 'text-base' : 'text-lg'} font-mono font-semibold text-gray-100`}>{q ? q.last.toFixed(2) : '—'}</div>
-                      <div className={`${grid ? 'text-xs' : 'text-sm'} font-mono font-semibold ${q ? (up ? 'text-green-400' : 'text-red-400') : 'text-gray-600'}`}>
+                      <div className={`${grid ? 'text-xs leading-4' : 'text-sm'} font-mono font-semibold ${q ? (up ? 'text-green-400' : 'text-red-400') : 'text-gray-600'}`}>
                         {q && q.changePct != null
                           ? (grid && !isOpen
-                              ? `${up ? '+' : ''}${q.changePct.toFixed(2)}%`
+                              ? <>{up ? '+' : ''}{q.change?.toFixed(2)}<br />{up ? '+' : ''}{q.changePct.toFixed(2)}%</>
                               : `${up ? '+' : ''}${q.change?.toFixed(2)} (${up ? '+' : ''}${q.changePct.toFixed(2)}%)`)
                           : ''}
                       </div>
