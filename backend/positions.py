@@ -40,6 +40,52 @@ def schwab_shares() -> tuple[dict, str | None]:
     return data, err
 
 
+_opt_cache: dict = {"at": 0.0, "data": None, "error": None}
+
+
+def schwab_options() -> tuple[list | None, str | None]:
+    """(open short options in the Schwab account, error) with a 60s cache.
+    None (not []) when Schwab couldn't be read, so callers can tell "nothing
+    open" from "don't know"."""
+    with _lock:
+        if _opt_cache["at"] and time.time() - _opt_cache["at"] < CACHE_S:
+            return _opt_cache["data"], _opt_cache["error"]
+    try:
+        data, err = schwab_source.get_option_positions(), None
+    except schwab_source.SchwabUnavailable as exc:
+        data, err = None, str(exc)
+    except Exception as exc:
+        data, err = None, f"positions parse error: {exc}"
+    with _lock:
+        _opt_cache.update(at=time.time(), data=data, error=err)
+    return data, err
+
+
+def _okey(o: dict) -> tuple:
+    return (str(o.get("symbol", "")).upper(), str(o.get("putCall", "")).upper()[:1],
+            round(float(o.get("strike") or 0), 3), o.get("expiration"))
+
+
+def effective_options(cfg: dict) -> list[dict]:
+    """Open short options as they really are: Schwab's live list wins for
+    Schwab contracts (a saved one that's gone was closed, rolled or assigned,
+    so it's dropped; a live one not saved yet is added), saved entries from
+    other brokers stay. Saved fields (credit so far, basis) carry over onto
+    the matching live contract. If Schwab can't be read, the saved list is
+    used as is. Display only: the saved list is never rewritten here."""
+    saved = cfg.get("openOptions", []) or []
+    live, _ = schwab_options()
+    if live is None:
+        return saved
+    live_keys = {_okey(o) for o in live}
+    by_key = {_okey(o): o for o in saved}
+    out = [o for o in saved
+           if str(o.get("broker", "")).lower() != "schwab" and _okey(o) not in live_keys]
+    for o in live:
+        out.append({**o, **by_key.get(_okey(o), {}), "broker": "Schwab"})
+    return out
+
+
 def effective_watchlist(cfg: dict) -> list[dict]:
     """The Positions list with Schwab's share counts applied, plus any Schwab
     holding that isn't on it yet. Each entry gets sharesSource: schwab|manual."""
@@ -68,8 +114,9 @@ def effective_watchlist(cfg: dict) -> list[dict]:
 
 
 def with_positions(cfg: dict) -> dict:
-    """cfg with its watchlist replaced by the effective one (never saved)."""
-    return {**cfg, "watchlist": effective_watchlist(cfg)}
+    """cfg with its watchlist and open options replaced by what the Schwab
+    account actually holds (never saved)."""
+    return {**cfg, "watchlist": effective_watchlist(cfg), "openOptions": effective_options(cfg)}
 
 
 def scan_symbols(cfg: dict, default_symbols) -> list[str]:
