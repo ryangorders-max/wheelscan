@@ -2061,7 +2061,7 @@ function LineChart({ xs, series, xFmt, yFmt, hlines = [], vlines = [], dots = []
         {hover != null
           ? <>
               <span className="text-gray-300">{xFmt(xs[hover])}</span>
-              {series.map(s => <span key={s.key} style={{ color: s.color }}>{s.name} {money(s.values[hover])}</span>)}
+              {series.map(s => <span key={s.key} style={{ color: s.color }}>{s.name} {yFmt(s.values[hover])}</span>)}
             </>
           : series.map(s => <span key={s.key} style={{ color: s.color }}>— {s.name}</span>)}
       </div>
@@ -2104,7 +2104,7 @@ function makeModel(s, ivMult) {
   };
 }
 
-function PnlTable({ s, model, rangePct }) {
+function PnlTable({ s, model, rangePct, conv = v => v, unit = '$' }) {
   const nDays = s.decay.length - 1;
   const cols = [...new Set(Array.from({ length: Math.min(7, nDays + 1) }, (_, i) =>
     Math.round(i * nDays / Math.max(Math.min(6, nDays), 1))))];
@@ -2112,7 +2112,7 @@ function PnlTable({ s, model, rangePct }) {
   const step = (hi - lo) / (N - 1);
   const prices = Array.from({ length: N }, (_, i) => hi - i * step);
   const nowRow = prices.reduce((b, p, i) => (Math.abs(p - s.price) < Math.abs(prices[b] - s.price) ? i : b), 0);
-  const grid = prices.map(p => cols.map(d => model(p, d)));
+  const grid = prices.map(p => cols.map(d => conv(model(p, d))));
   const maxAbs = Math.max(1, ...grid.flat().map(Math.abs));
   const cellBg = v => v >= 0 ? `rgba(22,163,74,${0.15 + 0.75 * Math.min(v / maxAbs, 1)})` : `rgba(220,38,38,${0.15 + 0.75 * Math.min(-v / maxAbs, 1)})`;
   return (
@@ -2129,11 +2129,13 @@ function PnlTable({ s, model, rangePct }) {
                 <span className="text-gray-500"> {((p / s.price - 1) * 100).toFixed(0)}%</span></td>
               {grid[r].map((v, c) => (
                 <td key={c} className="px-1 py-0.5 text-right text-white" style={{ background: cellBg(v) }}>
-                  {v >= 0 ? '+' : '−'}{Math.abs(v) >= 1000 ? `${(Math.abs(v) / 1000).toFixed(1)}k` : Math.abs(v).toFixed(0)}</td>))}
+                  {unit === '%'
+                    ? `${v < 0 ? '−' : ''}${Math.abs(v).toFixed(0)}`
+                    : `${v >= 0 ? '+' : '−'}${Math.abs(v) >= 1000 ? `${(Math.abs(v) / 1000).toFixed(1)}k` : Math.abs(v).toFixed(0)}`}</td>))}
             </tr>))}
         </tbody>
       </table>
-      <div className="text-[10px] text-gray-500 mt-1">P/L in dollars for the whole position · dashed row = today's price</div>
+      <div className="text-[10px] text-gray-500 mt-1">{unit === '%' ? (s.creditPerShare > 0 ? 'P/L as % of max profit (60 = 60%)' : 'P/L as % of the debit paid') : 'P/L in dollars for the whole position'} · dashed row = today's price</div>
     </div>
   );
 }
@@ -2143,6 +2145,7 @@ function StrategyCard({ s, test = false }) {
   const [view, setView]   = useState('charts');
   const [ivMult, setIvMult] = useState(1);
   const [rangePct, setRangePct] = useState(25);
+  const [unit, setUnit]   = useState('$');   // '$' dollars, '%' of max profit (credit) / of debit paid
   const model = React.useMemo(() => (s.error ? null : makeModel(s, ivMult)), [s, ivMult]);
   if (s.error) return (
     <div className="bg-gray-900 border border-gray-800 rounded-xl p-4 text-sm text-red-400">{s.symbol} {s.expiration}: {s.error}</div>);
@@ -2153,6 +2156,13 @@ function StrategyCard({ s, test = false }) {
   const curve = s.curve.map(p => ({ price: p.price, today: model(p.price, 0), half: model(p.price, halfDay), expiry: model(p.price, s.decay.length - 1) }));
   const days = decay.map((_, i) => i);
   const dateAt = i => decay[i].date;
+  // % base: a credit trade's max profit (60% = the usual close), a debit trade's cost
+  const isCredit = s.creditPerShare > 0;
+  const pctBase = isCredit ? (s.maxProfit || s.credit) : Math.abs(s.credit) || 1;
+  const conv = v => (unit === '%' ? v / pctBase * 100 : v);
+  const yFmt = v => (unit === '%' ? `${v >= 0 ? '' : '−'}${Math.abs(v).toFixed(0)}%` : money(v));
+  // close price that books a given % of max profit (credit) or return on debit
+  const pxForPct = pct => isCredit ? s.creditPerShare * (1 - pct / 100) : Math.abs(s.creditPerShare) * (1 + pct / 100);
   // What-if GTC price typed here (per share, per spread); otherwise Schwab's order or the 60% rule.
   const gtcPx = gtcIn !== '' && !isNaN(Number(gtcIn)) ? Number(gtcIn) : s.gtc?.price;
   // credit trades pay to close; debit trades (calendars, long options) get paid to close
@@ -2207,17 +2217,27 @@ function StrategyCard({ s, test = false }) {
             : s.gtc ? (test ? 'Close target · 60% rule' : 'No GTC at Schwab · 60% rule')
             : 'Set a close price →'}
         </span>
-        {gtcPx != null && <span className="font-mono text-gray-100">@ ${gtcPx.toFixed(2)} → {gtcProfit >= 0 ? '+' : ''}{money(gtcProfit)}</span>}
+        {gtcPx != null && <span className="font-mono text-gray-100">@ ${gtcPx.toFixed(2)} → {gtcProfit >= 0 ? '+' : ''}{money(gtcProfit)}
+          <span className="text-gray-400"> ({(gtcProfit / pctBase * 100).toFixed(0)}%{isCredit ? ' of max' : ' on debit'})</span></span>}
         {gtcPx != null && (
           <span className="text-gray-400">
             {fillDate
               ? (fillIdx === 0 ? 'already there at today\'s mid' : `fills ≈ ${shortDate(fillDate)} (${fillIdx}d) if ${s.symbol} sits at $${s.price}`)
               : `not reached before expiry at $${s.price}`}
           </span>)}
-        <label className="ml-auto flex items-center gap-1 text-gray-500">what-if $
-          <input value={gtcIn} onChange={e => setGtcIn(e.target.value)} inputMode="decimal" placeholder={gtcPx?.toFixed(2) ?? ''}
-                 className="w-16 bg-gray-700 border border-gray-600 rounded px-1.5 py-0.5 text-gray-100 font-mono" />
-        </label>
+        <div className="ml-auto flex items-center gap-1">
+          {[50, 60, 70, 80].map(pct => {
+            const px = Math.max(0, pxForPct(pct));
+            const on = gtcPx != null && Math.abs(gtcPx - px) < 0.005;
+            return <button key={pct} onClick={() => setGtcIn(px.toFixed(2))} title={`close at $${px.toFixed(2)}`}
+              className={`px-1.5 py-0.5 rounded font-mono ${on ? 'bg-yellow-400 text-gray-900' : 'bg-gray-700 text-gray-300'}`}>{pct}%</button>;
+          })}
+          <label className="flex items-center gap-1 text-gray-500 ml-1">$
+            <input value={gtcIn} onChange={e => setGtcIn(e.target.value)} inputMode="decimal" placeholder={gtcPx?.toFixed(2) ?? ''}
+                   className="w-14 bg-gray-700 border border-gray-600 rounded px-1.5 py-0.5 text-gray-100 font-mono" />
+          </label>
+          {gtcIn !== '' && <button onClick={() => setGtcIn('')} className="text-gray-500 underline" title="back to the Schwab order / 60% rule">reset</button>}
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
@@ -2225,6 +2245,11 @@ function StrategyCard({ s, test = false }) {
           {['charts', 'table'].map(v => (
             <button key={v} onClick={() => setView(v)}
               className={`px-3 py-1 capitalize ${view === v ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-400'}`}>{v}</button>))}
+        </div>
+        <div className="flex rounded-md overflow-hidden border border-gray-700" title={isCredit ? '% of max profit (the credit)' : '% return on the debit paid'}>
+          {['$', '%'].map(u => (
+            <button key={u} onClick={() => setUnit(u)}
+              className={`px-2.5 py-1 ${unit === u ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-400'}`}>{u}</button>))}
         </div>
         <label className="flex items-center gap-2 text-gray-400" title="What if implied volatility moves? x1 = today's">
           IV {Math.round(avgIv * ivMult)}% <span className="text-gray-600">×{ivMult.toFixed(1)}</span>
@@ -2237,30 +2262,30 @@ function StrategyCard({ s, test = false }) {
           </label>)}
       </div>
 
-      {view === 'table' ? <PnlTable s={s} model={model} rangePct={rangePct} /> : <>
+      {view === 'table' ? <PnlTable s={s} model={model} rangePct={rangePct} conv={conv} unit={unit} /> : <>
       <div>
         <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1">Theta decay · P/L by date</div>
-        <LineChart xs={days} xFmt={i => shortDate(dateAt(i))} yFmt={money}
+        <LineChart xs={days} xFmt={i => shortDate(dateAt(i))} yFmt={yFmt}
           series={[
-            { key: 'flat', name: `flat $${s.price}`, values: decay.map(p => p.flat), color: '#a5b4fc', width: 2.5 },
-            { key: 'up', name: `+1σ`, values: decay.map(p => p.up), color: '#4ade80', dash: '6 4', width: 1.5 },
-            { key: 'down', name: `−1σ`, values: decay.map(p => p.down), color: '#f87171', dash: '6 4', width: 1.5 },
+            { key: 'flat', name: `flat $${s.price}`, values: decay.map(p => conv(p.flat)), color: '#a5b4fc', width: 2.5 },
+            { key: 'up', name: `+1σ`, values: decay.map(p => conv(p.up)), color: '#4ade80', dash: '6 4', width: 1.5 },
+            { key: 'down', name: `−1σ`, values: decay.map(p => conv(p.down)), color: '#f87171', dash: '6 4', width: 1.5 },
           ]}
-          hlines={gtcProfit != null ? [{ y: gtcProfit, color: '#facc15', label: `close +${money(gtcProfit)}` }] : []}
+          hlines={gtcProfit != null ? [{ y: conv(gtcProfit), color: '#facc15', label: `close +${yFmt(conv(gtcProfit))}` }] : []}
           vlines={erIdx >= 0 ? [{ x: erIdx, color: '#fb923c', label: 'ER' }] : []}
-          dots={fillIdx >= 0 ? [{ x: fillIdx, y: decay[fillIdx].flat, color: '#facc15' }] : []} />
+          dots={fillIdx >= 0 ? [{ x: fillIdx, y: conv(decay[fillIdx].flat), color: '#facc15' }] : []} />
       </div>
 
       <div>
         <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1">P/L by stock price</div>
-        <LineChart xs={curve.map(p => p.price)} xFmt={p => `$${p.toFixed(p < 20 ? 2 : 0)}`} yFmt={money}
+        <LineChart xs={curve.map(p => p.price)} xFmt={p => `$${p.toFixed(p < 20 ? 2 : 0)}`} yFmt={yFmt}
           series={[
-            { key: 'today', name: 'today', values: curve.map(p => p.today), color: '#a5b4fc', width: 2 },
-            { key: 'half', name: shortDate(s.halfwayDate), values: curve.map(p => p.half), color: '#9ca3af', dash: '6 4', width: 1.5 },
-            { key: 'expiry', name: 'expiry', values: curve.map(p => p.expiry), color: '#f9fafb', width: 2 },
+            { key: 'today', name: 'today', values: curve.map(p => conv(p.today)), color: '#a5b4fc', width: 2 },
+            { key: 'half', name: shortDate(s.halfwayDate), values: curve.map(p => conv(p.half)), color: '#9ca3af', dash: '6 4', width: 1.5 },
+            { key: 'expiry', name: 'expiry', values: curve.map(p => conv(p.expiry)), color: '#f9fafb', width: 2 },
           ]}
           vlines={[{ x: s.price, color: '#60a5fa', label: 'now' }, ...s.breakevens.map(b => ({ x: b, color: '#6b7280', label: 'BE' }))]}
-          hlines={gtcProfit != null ? [{ y: gtcProfit, color: '#facc15' }] : []} />
+          hlines={gtcProfit != null ? [{ y: conv(gtcProfit), color: '#facc15' }] : []} />
       </div>
       </>}
     </div>
