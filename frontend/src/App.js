@@ -2005,6 +2005,186 @@ function CoveredCallBoard({ positionCount }) {
   );
 }
 
+// ─── P/L & THETA ─────────────────────────────────────────────────────────────
+// Open Schwab option positions as strategies (spreads grouped), with the
+// working GTC close order, theta decay to expiry and the payoff by price.
+const money = v => v == null ? '—' : `${v < 0 ? '−' : ''}$${Math.abs(v).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+const shortDate = iso => { const [, m, d] = iso.split('-'); return `${Number(m)}/${Number(d)}`; };
+
+function LineChart({ xs, series, xFmt, yFmt, hlines = [], vlines = [], dots = [], height = 210 }) {
+  const [hover, setHover] = useState(null);
+  // 400 wide so the 11px labels stay readable when scaled down to a phone
+  const W = 400, H = height, P = { l: 50, r: 8, t: 12, b: 22 };
+  const ys = series.flatMap(s => s.values).concat(hlines.map(h => h.y)).filter(v => v != null && isFinite(v));
+  let lo = Math.min(0, ...ys), hi = Math.max(0, ...ys);
+  if (hi - lo < 1) { hi += 1; lo -= 1; }
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  const x0 = xs[0], x1 = xs[xs.length - 1] === x0 ? x0 + 1 : xs[xs.length - 1];
+  const X = x => P.l + (x - x0) / (x1 - x0) * (W - P.l - P.r);
+  const Y = y => P.t + (hi - y) / (hi - lo) * (H - P.t - P.b);
+  const path = vals => vals.map((v, i) => `${i ? 'L' : 'M'}${X(xs[i]).toFixed(1)},${Y(v).toFixed(1)}`).join('');
+  const ticks = [lo + pad, (lo + hi) / 2, hi - pad];
+  function onMove(e) {
+    const r = e.currentTarget.getBoundingClientRect();
+    const x = x0 + ((e.clientX - r.left) / r.width * W - P.l) / (W - P.l - P.r) * (x1 - x0);
+    let best = 0;
+    xs.forEach((v, i) => { if (Math.abs(v - x) < Math.abs(xs[best] - x)) best = i; });
+    setHover(best);
+  }
+  return (
+    <div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto touch-none select-none"
+           onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={() => setHover(null)}>
+        {ticks.map((t, i) => (
+          <g key={i}>
+            <line x1={P.l} x2={W - P.r} y1={Y(t)} y2={Y(t)} stroke="#1f2937" />
+            <text x={P.l - 6} y={Y(t) + 4} textAnchor="end" fontSize="11" fill="#6b7280">{yFmt(t)}</text>
+          </g>))}
+        <line x1={P.l} x2={W - P.r} y1={Y(0)} y2={Y(0)} stroke="#4b5563" />
+        {[0, Math.floor((xs.length - 1) / 2), xs.length - 1].map(i => (
+          <text key={i} x={X(xs[i])} y={H - 6} textAnchor={i === 0 ? 'start' : i === xs.length - 1 ? 'end' : 'middle'} fontSize="11" fill="#6b7280">{xFmt(xs[i])}</text>))}
+        {vlines.map((v, i) => (
+          <g key={i}>
+            <line x1={X(v.x)} x2={X(v.x)} y1={P.t} y2={H - P.b} stroke={v.color} strokeDasharray="3 3" />
+            {v.label && <text x={X(v.x) + 3} y={P.t + 10} fontSize="10" fill={v.color}>{v.label}</text>}
+          </g>))}
+        {hlines.map((h, i) => (
+          <g key={i}>
+            <line x1={P.l} x2={W - P.r} y1={Y(h.y)} y2={Y(h.y)} stroke={h.color} strokeDasharray="5 4" />
+            {h.label && <text x={W - P.r - 2} y={Y(h.y) - 4} textAnchor="end" fontSize="10" fill={h.color}>{h.label}</text>}
+          </g>))}
+        {series.map(s => <path key={s.key} d={path(s.values)} fill="none" stroke={s.color} strokeWidth={s.width || 2} strokeDasharray={s.dash} />)}
+        {dots.map((d, i) => <circle key={i} cx={X(d.x)} cy={Y(d.y)} r="5" fill={d.color} stroke="#111827" strokeWidth="2" />)}
+        {hover != null && <line x1={X(xs[hover])} x2={X(xs[hover])} y1={P.t} y2={H - P.b} stroke="#9ca3af" />}
+      </svg>
+      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-mono min-h-[16px]">
+        {hover != null
+          ? <>
+              <span className="text-gray-300">{xFmt(xs[hover])}</span>
+              {series.map(s => <span key={s.key} style={{ color: s.color }}>{s.name} {money(s.values[hover])}</span>)}
+            </>
+          : series.map(s => <span key={s.key} style={{ color: s.color }}>— {s.name}</span>)}
+      </div>
+    </div>
+  );
+}
+
+function StrategyCard({ s }) {
+  const [gtcIn, setGtcIn] = useState('');
+  if (s.error) return (
+    <div className="bg-gray-900 border border-gray-800 rounded-xl p-4 text-sm text-red-400">{s.symbol} {s.expiration}: {s.error}</div>);
+  const days = s.decay.map((_, i) => i);
+  const dateAt = i => s.decay[i].date;
+  // What-if GTC price typed here (per share, per spread); otherwise Schwab's order or the 60% rule.
+  const gtcPx = gtcIn !== '' && !isNaN(Number(gtcIn)) ? Number(gtcIn) : s.gtc?.price;
+  const gtcProfit = gtcPx != null ? (s.creditPerShare - gtcPx) * 100 * s.units : null;
+  const fillIdx = gtcProfit != null ? s.decay.findIndex(p => p.flat >= gtcProfit - 0.005) : -1;
+  const fillDate = fillIdx >= 0 ? dateAt(fillIdx) : null;
+  const erIdx = s.earnings ? s.decay.findIndex(p => p.date === s.earnings) : -1;
+  const up = s.pnlNow >= 0;
+  const legs = s.legs.map(l => `${l.qty > 0 ? '+' : '−'}${Math.abs(l.qty)} ${l.strike}${l.putCall[0]}`).join(' / ');
+  const stats = [
+    ['Credit', money(s.credit)],
+    ['Close now', money(s.closeNow)],
+    ['Theta / day', <span className={s.thetaPerDay >= 0 ? 'text-green-400' : 'text-red-400'}>{s.thetaPerDay >= 0 ? '+' : ''}{money(s.thetaPerDay)}</span>],
+    ['Max profit', money(s.maxProfit)],
+    ['Max loss', s.maxLoss != null ? money(s.maxLoss) : s.label === 'Covered call' ? 'covered by shares' : 'unlimited'],
+    ['Breakeven', s.breakevens.length ? s.breakevens.map(b => `$${b}`).join(' · ') : '—'],
+    ['Return', s.returnOnRisk != null ? `${s.returnOnRisk}%` : '—'],
+    ['1σ move', `±$${s.expectedMove}`],
+  ];
+  return (
+    <div className="bg-gray-900 border border-gray-800 rounded-xl p-4 flex flex-col gap-3">
+      <div className="flex justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <span className="text-lg font-bold text-white">{s.symbol}</span>
+            <span className="text-sm text-gray-300">{s.label}</span>
+            {s.earnings && <span className="text-[11px] font-semibold text-orange-300 bg-orange-950 rounded px-1.5">ER {shortDate(s.earnings)}</span>}
+          </div>
+          <div className="text-xs text-gray-500 font-mono">{legs} · exp {shortDate(s.expiration)} · {s.dte}d · stock ${s.price}</div>
+        </div>
+        <div className="text-right shrink-0">
+          <div className={`text-lg font-mono font-semibold ${up ? 'text-green-400' : 'text-red-400'}`}>{up ? '+' : ''}{money(s.pnlNow)}</div>
+          {s.pctOfMax != null && <div className="text-xs text-gray-500 font-mono">{s.pctOfMax}% of max</div>}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-1 text-xs">
+        {stats.map(([k, v]) => (
+          <div key={k} className="flex justify-between gap-2"><span className="text-gray-500">{k}</span><span className="font-mono text-gray-100 text-right">{v}</span></div>))}
+      </div>
+
+      <div className="rounded-lg bg-gray-800/60 px-3 py-2 text-xs flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="text-yellow-300 font-semibold">
+          {gtcIn !== '' ? 'What-if close' : s.gtc?.source === 'schwab' ? 'GTC working at Schwab' : 'No GTC at Schwab · 60% rule'}
+        </span>
+        {gtcPx != null && <span className="font-mono text-gray-100">@ ${gtcPx.toFixed(2)} → {gtcProfit >= 0 ? '+' : ''}{money(gtcProfit)}</span>}
+        {gtcPx != null && (
+          <span className="text-gray-400">
+            {fillDate
+              ? (fillIdx === 0 ? 'already there at today\'s mid' : `fills ≈ ${shortDate(fillDate)} (${fillIdx}d) if ${s.symbol} sits at $${s.price}`)
+              : `not reached before expiry at $${s.price}`}
+          </span>)}
+        <label className="ml-auto flex items-center gap-1 text-gray-500">what-if $
+          <input value={gtcIn} onChange={e => setGtcIn(e.target.value)} inputMode="decimal" placeholder={gtcPx?.toFixed(2) ?? ''}
+                 className="w-16 bg-gray-700 border border-gray-600 rounded px-1.5 py-0.5 text-gray-100 font-mono" />
+        </label>
+      </div>
+
+      <div>
+        <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1">Theta decay · P/L by date</div>
+        <LineChart xs={days} xFmt={i => shortDate(dateAt(i))} yFmt={money}
+          series={[
+            { key: 'flat', name: `flat $${s.price}`, values: s.decay.map(p => p.flat), color: '#a5b4fc', width: 2.5 },
+            { key: 'up', name: `+1σ`, values: s.decay.map(p => p.up), color: '#4ade80', dash: '6 4', width: 1.5 },
+            { key: 'down', name: `−1σ`, values: s.decay.map(p => p.down), color: '#f87171', dash: '6 4', width: 1.5 },
+          ]}
+          hlines={gtcProfit != null ? [{ y: gtcProfit, color: '#facc15', label: `close +${money(gtcProfit)}` }] : []}
+          vlines={erIdx >= 0 ? [{ x: erIdx, color: '#fb923c', label: 'ER' }] : []}
+          dots={fillIdx >= 0 ? [{ x: fillIdx, y: s.decay[fillIdx].flat, color: '#facc15' }] : []} />
+      </div>
+
+      <div>
+        <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1">P/L by stock price</div>
+        <LineChart xs={s.curve.map(p => p.price)} xFmt={p => `$${p.toFixed(p < 20 ? 2 : 0)}`} yFmt={money}
+          series={[
+            { key: 'today', name: 'today', values: s.curve.map(p => p.today), color: '#a5b4fc', width: 2 },
+            { key: 'half', name: shortDate(s.halfwayDate), values: s.curve.map(p => p.half), color: '#9ca3af', dash: '6 4', width: 1.5 },
+            { key: 'expiry', name: 'expiry', values: s.curve.map(p => p.expiry), color: '#f9fafb', width: 2 },
+          ]}
+          vlines={[{ x: s.price, color: '#60a5fa', label: 'now' }, ...s.breakevens.map(b => ({ x: b, color: '#6b7280', label: 'BE' }))]}
+          hlines={gtcProfit != null ? [{ y: gtcProfit, color: '#facc15' }] : []} />
+      </div>
+    </div>
+  );
+}
+
+function PnlTab() {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState('');
+  const [loading, setLoading] = useState(true);
+  const load = useCallback(() => {
+    setLoading(true);
+    fetch(`${API}/pnl`).then(r => r.json()).then(d => { setData(d); setErr(d.error || ''); })
+      .catch(e => setErr(e.message)).finally(() => setLoading(false));
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  const strategies = data?.strategies || [];
+  return (
+    <div className="flex-1 w-full max-w-4xl mx-auto px-3 py-3 flex flex-col gap-3">
+      <div className="flex items-center justify-between text-xs text-gray-500">
+        <span>Schwab option positions · options only (covered-call shares not in the curve) · IV held constant</span>
+        <button onClick={load} className="px-2 py-0.5 rounded bg-gray-800 text-gray-300">{loading ? 'Loading…' : '↻ Refresh'}</button>
+      </div>
+      {err && <div className="text-sm text-red-400">{err}</div>}
+      {data?.ordersError && <div className="text-xs text-yellow-500">Couldn't read open orders from Schwab, so GTCs show the 60% rule instead ({data.ordersError}).</div>}
+      {!loading && !err && strategies.length === 0 && <div className="text-sm text-gray-500">No open option positions at Schwab.</div>}
+      {strategies.map(s => <StrategyCard key={`${s.symbol}|${s.expiration}`} s={s} />)}
+    </div>
+  );
+}
+
 function PositionsTab() {
   const [watchlist,       setWatchlist]       = useState([]);  // [{symbol, entryCondition, notes, costBasis, shares}]
   const [input,           setInput]           = useState('');
@@ -2818,13 +2998,13 @@ function MainApp() {
 
       {/* ── TOP BAR ── */}
       <div className="sticky top-0 z-20 bg-gray-900 border-b border-gray-800 px-3 sm:px-6 py-3">
-        <div className={`flex flex-wrap items-end ${tab === 'watch' ? 'gap-3' : 'gap-6'}`}>
+        <div className={`flex flex-wrap items-end ${tab === 'watch' || tab === 'pnl' ? 'gap-3' : 'gap-6'}`}>
           <div className="flex items-baseline gap-2 mr-1">
             <span className="text-lg font-bold text-white tracking-tight">WheelScan</span>
             <span className="text-xs text-gray-500">CSP Screener</span>
           </div>
 
-          <div className={tab === 'watch' ? 'hidden' : 'contents'}>
+          <div className={tab === 'watch' || tab === 'pnl' ? 'hidden' : 'contents'}>
           {/* collateral floor — filter only, not scored */}
           <div className="flex flex-col gap-1 min-w-[160px]">
             <label className="text-xs text-gray-400">
@@ -2907,13 +3087,13 @@ function MainApp() {
 
           {/* AI spend + tab switcher */}
           <div className="ml-auto flex items-center gap-3">
-          {tab !== 'watch' && <CouncilSpend />}
+          {tab !== 'watch' && tab !== 'pnl' && <CouncilSpend />}
           <div className="flex items-center gap-0.5 bg-gray-800 rounded-lg p-0.5">
-            {['watch', 'screener', 'positions'].map(t => (
+            {['watch', 'screener', 'positions', 'pnl'].map(t => (
               <button key={t} onClick={() => setTab(t)}
                 className={`px-3 sm:px-4 py-1.5 rounded-md text-sm font-medium transition-colors capitalize
                   ${tab === t ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-gray-200'}`}>
-                {t.charAt(0).toUpperCase() + t.slice(1)}
+                {t === 'pnl' ? 'P/L' : t.charAt(0).toUpperCase() + t.slice(1)}
               </button>
             ))}
           </div>
@@ -2927,6 +3107,7 @@ function MainApp() {
                                  hideEarnings={hideEarnings} minQuality={minQuality} />}
       {tab === 'positions'  && <PositionsTab />}
       {tab === 'watch'      && <WatchTab />}
+      {tab === 'pnl'        && <PnlTab />}
     </div>
   );
 }

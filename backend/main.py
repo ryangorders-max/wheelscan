@@ -16,6 +16,7 @@ from quality import attach_quality
 from rolls import get_rolls
 from watch import get_watch, default_symbols
 import positions
+import pnl
 from fundamentals import get_fundamentals
 from exposure import get_exposure
 import schwab_source
@@ -306,6 +307,13 @@ def open_options():
     except schwab_source.SchwabUnavailable as exc:
         schwab, err = [], str(exc)
     return {"saved": cfg.get("openOptions", []), "schwab": schwab, "schwabError": err}
+
+
+@app.get("/pnl")
+def pnl_view():
+    """Open Schwab option positions grouped into strategies, with P/L now,
+    theta, the working GTC close order, and decay / payoff curves."""
+    return pnl.get_pnl()
 
 
 @app.get("/positions/shares")

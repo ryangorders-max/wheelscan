@@ -76,6 +76,7 @@ def _chain_by_expiration(symbol: str, exp_map_key: str) -> dict[str, pd.DataFram
                     "openInterest": c.get("openInterest") or 0,
                     "impliedVolatility": (iv_raw / 100.0) if iv_raw and iv_raw > 0 else None,
                     "delta": c.get("delta"),
+                    "theta": c.get("theta"),   # per share per day, already negative for longs
                     # last actual trade and today's contracts traded, so a
                     # wide market with nothing printed today can be flagged
                     "last": c.get("last") or 0.0,
@@ -154,6 +155,53 @@ def get_option_positions() -> list[dict]:
             "openPremium": round(_num(p.get("averagePrice")), 2) or None,
             "broker": "Schwab",
         })
+    return out
+
+
+def get_option_legs() -> list[dict]:
+    """Every option position, long and short, with a signed quantity:
+    [{symbol, occ, putCall, strike, expiration, qty (+long / -short), avgPrice}].
+    Used to rebuild spreads (a credit spread is a short leg plus a long one)."""
+    data = _get("/positions")
+    out = []
+    for p in _position_rows(data):
+        inst = p.get("instrument") or {}
+        if inst.get("assetType") != "OPTION":
+            continue
+        occ = _parse_occ(inst.get("symbol", ""))
+        if not occ:
+            continue
+        qty = int(_num(p.get("longQuantity")) - _num(p.get("shortQuantity")))
+        if qty == 0:
+            continue
+        out.append({
+            "symbol": (inst.get("underlyingSymbol") or inst.get("symbol", "").split()[0]).upper(),
+            "occ": (inst.get("symbol") or "").replace(" ", ""),
+            **occ,
+            "putCall": inst.get("putCall") or occ["putCall"],
+            "qty": qty,
+            "avgPrice": round(_num(p.get("averagePrice")), 4),
+        })
+    return out
+
+
+def get_open_orders() -> list[dict]:
+    """Open (working) orders via the proxy's /orders, flattened:
+    [{price, orderType, duration, status, legs: [{occ, instruction, qty}]}].
+    Raises SchwabUnavailable if the proxy predates the /orders route."""
+    data = _get("/orders")
+    out = []
+    for o in data if isinstance(data, list) else []:
+        legs = []
+        for leg in o.get("orderLegCollection") or []:
+            inst = leg.get("instrument") or {}
+            if inst.get("assetType") != "OPTION":
+                continue
+            legs.append({"occ": (inst.get("symbol") or "").replace(" ", ""),
+                         "instruction": leg.get("instruction"), "qty": int(_num(leg.get("quantity")))})
+        if legs:
+            out.append({"price": _num(o.get("price")) or None, "orderType": o.get("orderType"),
+                        "duration": o.get("duration"), "status": o.get("status"), "legs": legs})
     return out
 
 
