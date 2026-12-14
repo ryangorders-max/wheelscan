@@ -316,6 +316,33 @@ def pnl_view():
     return pnl.get_pnl()
 
 
+class TestLeg(BaseModel):
+    putCall:    str                  # PUT, CALL or STOCK
+    qty:        int                  # + buy / - sell (shares for STOCK)
+    strike:     Optional[float] = None
+    expiration: Optional[str] = None
+    price:      Optional[float] = None   # your expected fill per share
+
+
+class TestRequest(BaseModel):
+    symbol: str
+    legs:   List[TestLeg]
+
+
+@app.get("/pnl/chain/{symbol}")
+def pnl_chain(symbol: str):
+    try:
+        return pnl.get_chain(symbol)
+    except schwab_source.SchwabUnavailable as exc:
+        return {"symbol": symbol.upper(), "error": f"Schwab unavailable: {exc}"}
+
+
+@app.post("/pnl/test")
+def pnl_test(req: TestRequest):
+    """Price a strategy before placing it (the tester on the P/L tab)."""
+    return pnl.test_strategy(req.symbol, [l.dict() for l in req.legs])
+
+
 @app.get("/positions/shares")
 def share_positions():
     """Long stock held in the Schwab account: {positions: {SYM: {shares, costBasis}}, error}."""

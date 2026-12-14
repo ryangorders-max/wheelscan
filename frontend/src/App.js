@@ -2069,7 +2069,7 @@ function LineChart({ xs, series, xFmt, yFmt, hlines = [], vlines = [], dots = []
   );
 }
 
-function StrategyCard({ s }) {
+function StrategyCard({ s, test = false }) {
   const [gtcIn, setGtcIn] = useState('');
   if (s.error) return (
     <div className="bg-gray-900 border border-gray-800 rounded-xl p-4 text-sm text-red-400">{s.symbol} {s.expiration}: {s.error}</div>);
@@ -2077,12 +2077,18 @@ function StrategyCard({ s }) {
   const dateAt = i => s.decay[i].date;
   // What-if GTC price typed here (per share, per spread); otherwise Schwab's order or the 60% rule.
   const gtcPx = gtcIn !== '' && !isNaN(Number(gtcIn)) ? Number(gtcIn) : s.gtc?.price;
-  const gtcProfit = gtcPx != null ? (s.creditPerShare - gtcPx) * 100 * s.units : null;
+  // credit trades pay to close; debit trades (calendars, long options) get paid to close
+  const gtcProfit = gtcPx != null
+    ? (s.creditPerShare > 0 ? s.creditPerShare - gtcPx : s.creditPerShare + gtcPx) * 100 * s.units + (s.stockPnl || 0)
+    : null;
   const fillIdx = gtcProfit != null ? s.decay.findIndex(p => p.flat >= gtcProfit - 0.005) : -1;
   const fillDate = fillIdx >= 0 ? dateAt(fillIdx) : null;
   const erIdx = s.earnings ? s.decay.findIndex(p => p.date === s.earnings) : -1;
   const up = s.pnlNow >= 0;
-  const legs = s.legs.map(l => `${l.qty > 0 ? '+' : '−'}${Math.abs(l.qty)} ${l.strike}${l.putCall[0]}`).join(' / ');
+  const multiExp = new Set(s.legs.filter(l => l.expiration).map(l => l.expiration)).size > 1;
+  const legs = s.legs.map(l => l.putCall === 'STOCK'
+    ? `${l.qty > 0 ? '+' : '−'}${Math.abs(l.qty)} sh`
+    : `${l.qty > 0 ? '+' : '−'}${Math.abs(l.qty)} ${l.strike}${l.putCall[0]}${multiExp ? ` ${shortDate(l.expiration)}` : ''}`).join(' / ');
   const stats = [
     ['Credit', money(s.credit)],
     ['Close now', money(s.closeNow)],
@@ -2102,7 +2108,7 @@ function StrategyCard({ s }) {
             <span className="text-sm text-gray-300">{s.label}</span>
             {s.earnings && <span className="text-[11px] font-semibold text-orange-300 bg-orange-950 rounded px-1.5">ER {shortDate(s.earnings)}</span>}
           </div>
-          <div className="text-xs text-gray-500 font-mono">{legs} · exp {shortDate(s.expiration)} · {s.dte}d · stock ${s.price}</div>
+          <div className="text-xs text-gray-500 font-mono">{legs} · {multiExp ? 'front exp' : 'exp'} {shortDate(s.expiration)} · {s.dte}d · stock ${s.price}</div>
         </div>
         <div className="text-right shrink-0">
           <div className={`text-lg font-mono font-semibold ${up ? 'text-green-400' : 'text-red-400'}`}>{up ? '+' : ''}{money(s.pnlNow)}</div>
@@ -2117,7 +2123,10 @@ function StrategyCard({ s }) {
 
       <div className="rounded-lg bg-gray-800/60 px-3 py-2 text-xs flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className="text-yellow-300 font-semibold">
-          {gtcIn !== '' ? 'What-if close' : s.gtc?.source === 'schwab' ? 'GTC working at Schwab' : 'No GTC at Schwab · 60% rule'}
+          {gtcIn !== '' ? (test ? 'Close target' : 'What-if close')
+            : s.gtc?.source === 'schwab' ? 'GTC working at Schwab'
+            : s.gtc ? (test ? 'Close target · 60% rule' : 'No GTC at Schwab · 60% rule')
+            : 'Set a close price →'}
         </span>
         {gtcPx != null && <span className="font-mono text-gray-100">@ ${gtcPx.toFixed(2)} → {gtcProfit >= 0 ? '+' : ''}{money(gtcProfit)}</span>}
         {gtcPx != null && (
@@ -2160,6 +2169,188 @@ function StrategyCard({ s }) {
   );
 }
 
+// ─── STRATEGY TESTER ─────────────────────────────────────────────────────────
+// Build a trade before placing it: start from a preset, then change any leg,
+// strike, expiry, quantity or fill price. Priced off the live Schwab chain.
+const PRESETS = [
+  ['csp', 'Cash-secured put'], ['cc', 'Covered call'], ['pcs', 'Put credit spread'], ['ccs', 'Call credit spread'],
+  ['ic', 'Iron condor'], ['jade', 'Jade lizard'], ['strangle', 'Short strangle'],
+  ['pcal', 'Put calendar'], ['ccal', 'Call calendar'], ['custom', 'Custom'],
+];
+let legSeq = 1;
+
+function chainMid(chain, exp, strike, pc) {
+  const row = (chain?.rows?.[exp] || []).find(r => r.strike === Number(strike));
+  const q = row?.[pc === 'PUT' ? 'put' : 'call'];
+  return q?.mid ?? null;
+}
+
+function presetLegs(id, chain, delta, widthPct) {
+  const S = chain.price;
+  const exps = chain.expirations;
+  const front = exps.reduce((b, e) => (Math.abs(e.dte - 35) < Math.abs(b.dte - 35) ? e : b), exps[0]).date;
+  const back = (exps.find(e => e.dte >= (exps.find(x => x.date === front)?.dte ?? 0) + 21) || exps[exps.length - 1]).date;
+  const rows = exp => chain.rows[exp] || [];
+  const byDelta = (exp, pc) => {
+    const side = pc === 'PUT' ? 'put' : 'call';
+    const otm = rows(exp).filter(r => r[side] && (pc === 'PUT' ? r.strike < S : r.strike > S) && r[side].delta != null);
+    if (!otm.length) return rows(exp)[0]?.strike;
+    return otm.reduce((b, r) => (Math.abs(Math.abs(r[side].delta) - delta) < Math.abs(Math.abs(b[side].delta) - delta) ? r : b)).strike;
+  };
+  const near = (exp, k) => rows(exp).reduce((b, r) => (Math.abs(r.strike - k) < Math.abs(b - k) ? r.strike : b), rows(exp)[0]?.strike);
+  const w = S * widthPct / 100;
+  const atm = exp => near(exp, S);
+  const L = (putCall, qty, strike, expiration) => ({ id: legSeq++, putCall, qty, strike, expiration,
+    price: putCall === 'STOCK' ? S : chainMid(chain, expiration, strike, putCall) });
+  const sp = byDelta(front, 'PUT'), sc = byDelta(front, 'CALL');
+  switch (id) {
+    case 'csp':      return [L('PUT', -1, sp, front)];
+    case 'cc':       return [L('STOCK', 100), L('CALL', -1, sc, front)];
+    case 'pcs':      return [L('PUT', -1, sp, front), L('PUT', 1, near(front, sp - w), front)];
+    case 'ccs':      return [L('CALL', -1, sc, front), L('CALL', 1, near(front, sc + w), front)];
+    case 'ic':       return [L('PUT', -1, sp, front), L('PUT', 1, near(front, sp - w), front),
+                             L('CALL', -1, sc, front), L('CALL', 1, near(front, sc + w), front)];
+    case 'jade':     return [L('PUT', -1, sp, front), L('CALL', -1, sc, front), L('CALL', 1, near(front, sc + w), front)];
+    case 'strangle': return [L('PUT', -1, sp, front), L('CALL', -1, sc, front)];
+    case 'pcal':     return [L('PUT', -1, atm(front), front), L('PUT', 1, atm(front), back)];
+    case 'ccal':     return [L('CALL', -1, atm(front), front), L('CALL', 1, atm(front), back)];
+    default:         return [L('PUT', -1, sp, front)];
+  }
+}
+
+function StrategyTester() {
+  const [open, setOpen]       = useState(false);
+  const [sym, setSym]         = useState('');
+  const [chain, setChain]     = useState(null);
+  const [cerr, setCerr]       = useState('');
+  const [loadingC, setLC]     = useState(false);
+  const [preset, setPreset]   = useState('pcs');
+  const [delta, setDelta]     = useState(0.2);
+  const [widthPct, setWidth]  = useState(5);
+  const [legs, setLegs]       = useState([]);
+  const [result, setResult]   = useState(null);
+  const [busy, setBusy]       = useState(false);
+
+  function loadChain(e) {
+    e?.preventDefault();
+    const s = sym.trim().toUpperCase();
+    if (!s) return;
+    setLC(true); setCerr(''); setResult(null);
+    fetch(`${API}/pnl/chain/${s}`).then(r => r.json()).then(d => {
+      if (d.error) { setCerr(d.error); setChain(null); return; }
+      setChain(d); setLegs(presetLegs(preset, d, delta, widthPct));
+    }).catch(err => setCerr(err.message)).finally(() => setLC(false));
+  }
+  function applyPreset(id) { setPreset(id); if (chain) setLegs(presetLegs(id, chain, delta, widthPct)); }
+
+  // re-price whenever the legs change (debounced)
+  useEffect(() => {
+    if (!chain || !legs.length) return;
+    const t = setTimeout(() => {
+      setBusy(true);
+      fetch(`${API}/pnl/test`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: chain.symbol, legs: legs.map(l => ({ putCall: l.putCall, qty: Number(l.qty) || 0,
+          strike: l.strike != null ? Number(l.strike) : null, expiration: l.expiration || null,
+          price: l.price === '' || l.price == null ? null : Number(l.price) })) }) })
+        .then(r => r.json()).then(setResult).catch(err => setResult({ error: err.message })).finally(() => setBusy(false));
+    }, 400);
+    return () => clearTimeout(t);
+  }, [legs, chain]);
+
+  function update(id, patch) {
+    setLegs(ls => ls.map(l => {
+      if (l.id !== id) return l;
+      const n = { ...l, ...patch };
+      // a new strike / expiry / type re-quotes the fill at mid unless you typed one
+      if (('strike' in patch || 'expiration' in patch || 'putCall' in patch) && !('price' in patch)) {
+        if (n.putCall === 'STOCK') { n.price = chain.price; n.strike = null; n.expiration = null; n.qty = Math.sign(n.qty || 1) * 100; }
+        else {
+          n.expiration = n.expiration || chain.expirations[0].date;
+          const ks = (chain.rows[n.expiration] || []).map(r => r.strike);
+          if (n.strike == null || !ks.includes(Number(n.strike))) n.strike = ks.reduce((b, k) => (Math.abs(k - chain.price) < Math.abs(b - chain.price) ? k : b), ks[0]);
+          n.price = chainMid(chain, n.expiration, n.strike, n.putCall);
+        }
+      }
+      return n;
+    }));
+  }
+  function addLeg() {
+    const exp = chain.expirations[0].date, ks = (chain.rows[exp] || []).map(r => r.strike);
+    const k = ks.reduce((b, x) => (Math.abs(x - chain.price) < Math.abs(b - chain.price) ? x : b), ks[0]);
+    setLegs(ls => [...ls, { id: legSeq++, putCall: 'PUT', qty: -1, strike: k, expiration: exp, price: chainMid(chain, exp, k, 'PUT') }]);
+  }
+
+  const inp = 'bg-gray-800 border border-gray-700 rounded px-1.5 py-1 text-xs text-gray-100';
+  return (
+    <div className="bg-gray-900 border border-indigo-900/60 rounded-xl">
+      <button onClick={() => setOpen(!open)} className="w-full flex justify-between items-center px-4 py-3 text-sm">
+        <span className="font-semibold text-indigo-300">Strategy tester</span>
+        <span className="text-gray-500 text-xs">{open ? 'hide' : 'try a trade before you place it'} {open ? '▴' : '▾'}</span>
+      </button>
+      {open && (
+        <div className="px-4 pb-4 flex flex-col gap-3">
+          <form onSubmit={loadChain} className="flex gap-2">
+            <input value={sym} onChange={e => setSym(e.target.value.toUpperCase())} placeholder="Ticker, e.g. INTC"
+                   className={`${inp} flex-1 text-sm py-1.5 uppercase`} />
+            <button className="px-3 rounded bg-indigo-600 text-white text-sm">{loadingC ? '…' : 'Load chain'}</button>
+          </form>
+          {cerr && <div className="text-xs text-red-400">{cerr}</div>}
+          {chain && (
+            <>
+              <div className="flex flex-wrap gap-1.5">
+                {PRESETS.map(([id, name]) => (
+                  <button key={id} onClick={() => applyPreset(id)}
+                    className={`px-2 py-1 rounded text-xs ${preset === id ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-300'}`}>{name}</button>))}
+              </div>
+              <div className="flex flex-wrap gap-3 text-xs text-gray-400 items-center">
+                <span>{chain.symbol} ${chain.price}</span>
+                <label className="flex items-center gap-1">short Δ
+                  <input type="number" step="0.05" min="0.05" max="0.5" value={delta} onChange={e => setDelta(Number(e.target.value))} className={`${inp} w-16`} /></label>
+                <label className="flex items-center gap-1">wing width %
+                  <input type="number" step="1" min="1" max="30" value={widthPct} onChange={e => setWidth(Number(e.target.value))} className={`${inp} w-14`} /></label>
+                <button onClick={() => applyPreset(preset)} className="px-2 py-1 rounded bg-gray-800 text-gray-300">re-apply preset</button>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                {legs.map(l => {
+                  const strikes = l.expiration ? (chain.rows[l.expiration] || []).map(r => r.strike) : [];
+                  const mid = l.putCall !== 'STOCK' ? chainMid(chain, l.expiration, l.strike, l.putCall) : chain.price;
+                  return (
+                    <div key={l.id} className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <select value={l.qty < 0 ? 'sell' : 'buy'} onChange={e => update(l.id, { qty: Math.abs(l.qty) * (e.target.value === 'sell' ? -1 : 1) })}
+                              className={`${inp} ${l.qty < 0 ? 'text-red-300' : 'text-green-300'}`}>
+                        <option value="sell">Sell</option><option value="buy">Buy</option></select>
+                      <input type="number" min="1" value={Math.abs(l.qty)} onChange={e => update(l.id, { qty: Math.sign(l.qty || -1) * Math.max(1, Number(e.target.value) || 1) })}
+                             className={`${inp} w-16`} />
+                      <select value={l.putCall} onChange={e => update(l.id, { putCall: e.target.value })} className={inp}>
+                        <option value="PUT">Put</option><option value="CALL">Call</option><option value="STOCK">Shares</option></select>
+                      {l.putCall !== 'STOCK' && <>
+                        <select value={l.expiration || ''} onChange={e => update(l.id, { expiration: e.target.value })} className={inp}>
+                          {chain.expirations.map(x => <option key={x.date} value={x.date}>{shortDate(x.date)} ({x.dte}d)</option>)}</select>
+                        <select value={l.strike ?? ''} onChange={e => update(l.id, { strike: Number(e.target.value) })} className={inp}>
+                          {strikes.map(k => <option key={k} value={k}>{k}</option>)}</select>
+                      </>}
+                      <label className="flex items-center gap-1 text-gray-500">fill $
+                        <input inputMode="decimal" value={l.price ?? ''} onChange={e => update(l.id, { price: e.target.value })} className={`${inp} w-16 font-mono`} /></label>
+                      {mid != null && Number(l.price) !== mid &&
+                        <button onClick={() => update(l.id, { price: mid })} className="text-gray-500 underline">mid {mid}</button>}
+                      <button onClick={() => setLegs(ls => ls.filter(x => x.id !== l.id))} className="ml-auto text-gray-500 hover:text-red-400 px-1">×</button>
+                    </div>);
+                })}
+                <button onClick={addLeg} className="self-start text-xs text-indigo-300">+ add leg</button>
+              </div>
+              {busy && <div className="text-xs text-gray-500">pricing…</div>}
+              {result && (result.error
+                ? <div className="text-xs text-red-400">{result.error}</div>
+                : <StrategyCard s={result} test />)}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PnlTab() {
   const [data, setData] = useState(null);
   const [err, setErr] = useState('');
@@ -2178,6 +2369,7 @@ function PnlTab() {
         <button onClick={load} className="px-2 py-0.5 rounded bg-gray-800 text-gray-300">{loading ? 'Loading…' : '↻ Refresh'}</button>
       </div>
       {err && <div className="text-sm text-red-400">{err}</div>}
+      <StrategyTester />
       {data?.ordersError && <div className="text-xs text-yellow-500">Couldn't read open orders from Schwab, so GTCs show the 60% rule instead ({data.ordersError}).</div>}
       {!loading && !err && strategies.length === 0 && <div className="text-sm text-gray-500">No open option positions at Schwab.</div>}
       {strategies.map(s => <StrategyCard key={`${s.symbol}|${s.expiration}`} s={s} />)}

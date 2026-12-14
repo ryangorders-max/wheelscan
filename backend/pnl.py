@@ -68,30 +68,52 @@ def implied_vol(price: float, S: float, K: float, T: float, is_put: bool) -> Opt
 
 # ── strategy naming ──────────────────────────────────────────────────────
 def label(legs: list[dict], shares: int) -> str:
-    shorts = [l for l in legs if l["qty"] < 0]
-    longs = [l for l in legs if l["qty"] > 0]
-    kinds = {l["putCall"] for l in legs}
-    if len(legs) == 1:
-        l = legs[0]
+    stock = [l for l in legs if l["putCall"] == "STOCK"]
+    opts = [l for l in legs if l["putCall"] != "STOCK"]
+    shares = shares + sum(l["qty"] for l in stock)
+    shorts = [l for l in opts if l["qty"] < 0]
+    longs = [l for l in opts if l["qty"] > 0]
+    puts = [l for l in opts if l["putCall"] == "PUT"]
+    calls = [l for l in opts if l["putCall"] == "CALL"]
+    exps = {l["expiration"] for l in opts}
+    if not opts:
+        return "Stock"
+    if len(opts) == 1:
+        l = opts[0]
         if l["qty"] < 0:
             if l["putCall"] == "CALL":
                 return "Covered call" if shares >= 100 * abs(l["qty"]) else "Short call"
             return "Cash-secured put"
         return f"Long {l['putCall'].lower()}"
-    if len(legs) == 2 and len(shorts) == 1 and len(longs) == 1 and len(kinds) == 1:
+    if len(opts) == 2 and len(shorts) == 1 and len(longs) == 1:
         s, l = shorts[0], longs[0]
-        if s["putCall"] == "PUT":
-            return "Put credit spread" if s["strike"] > l["strike"] else "Put debit spread"
-        return "Call credit spread" if s["strike"] < l["strike"] else "Call debit spread"
-    if len(legs) == 4 and len(shorts) == 2 and len(longs) == 2 and kinds == {"PUT", "CALL"}:
-        return "Iron condor"
-    return f"{len(legs)}-leg position"
+        if s["putCall"] == l["putCall"] and len(exps) == 2:
+            kind = s["putCall"].lower()
+            return f"{kind.capitalize()} calendar" if s["strike"] == l["strike"] else f"{kind.capitalize()} diagonal"
+        if s["putCall"] == l["putCall"]:
+            if s["putCall"] == "PUT":
+                return "Put credit spread" if s["strike"] > l["strike"] else "Put debit spread"
+            return "Call credit spread" if s["strike"] < l["strike"] else "Call debit spread"
+    if len(opts) == 2 and len(shorts) == 2 and len(puts) == 1 and len(calls) == 1:
+        return "Short straddle" if puts[0]["strike"] == calls[0]["strike"] else "Short strangle"
+    if len(opts) == 2 and len(longs) == 2 and len(puts) == 1 and len(calls) == 1:
+        return "Long straddle" if puts[0]["strike"] == calls[0]["strike"] else "Long strangle"
+    if len(opts) == 3 and len(exps) == 1:
+        sp = [l for l in shorts if l["putCall"] == "PUT"]
+        sc = [l for l in shorts if l["putCall"] == "CALL"]
+        lc = [l for l in longs if l["putCall"] == "CALL"]
+        if len(sp) == 1 and len(sc) == 1 and len(lc) == 1 and lc[0]["strike"] > sc[0]["strike"]:
+            return "Jade lizard"
+    if len(opts) == 4 and len(shorts) == 2 and len(longs) == 2 and len(puts) == 2 and len(calls) == 2 and len(exps) == 1:
+        sk = {l["strike"] for l in shorts}
+        return "Iron butterfly" if len(sk) == 1 else "Iron condor"
+    return f"{len(opts)}-leg position" + (" + stock" if stock else "")
 
 
 # ── close order matching ─────────────────────────────────────────────────
 def match_close_order(legs: list[dict], orders: list[dict]) -> Optional[dict]:
     """A working order that closes these legs (same contracts, *_TO_CLOSE)."""
-    occs = {l["occ"] for l in legs}
+    occs = {l.get("occ") for l in legs if l.get("occ")}
     for o in orders:
         o_occs = {x["occ"] for x in o["legs"]}
         closing = all(str(x.get("instruction", "")).endswith("TO_CLOSE") for x in o["legs"])
@@ -122,59 +144,69 @@ def _leg_quote(chain: dict, leg: dict) -> dict:
     return out
 
 
-def build(symbol: str, legs: list[dict], orders: list[dict], shares: int, today: Optional[date] = None) -> dict:
+def build(symbol: str, legs: list[dict], orders: list[dict], shares: int,
+          today: Optional[date] = None, chains: Optional[dict] = None, price: Optional[float] = None) -> dict:
+    """legs: [{putCall: PUT|CALL|STOCK, qty (+long/-short; shares for STOCK),
+    strike, expiration, avgPrice, occ?}]. Options may have different
+    expirations (calendars): everything is drawn to the FIRST expiration."""
     today = today or date.today()
-    exp = date.fromisoformat(legs[0]["expiration"])
-    days = max((exp - today).days, 0)
-    S = schwab_source.get_price(symbol)
-    chains = {}
-    for kind in {l["putCall"] for l in legs}:
+    opts = [l for l in legs if l["putCall"] != "STOCK"]
+    stock = [l for l in legs if l["putCall"] == "STOCK"]
+    if not opts:
+        raise ValueError("add at least one option leg")
+    end = min(date.fromisoformat(l["expiration"]) for l in opts)
+    last = max(date.fromisoformat(l["expiration"]) for l in opts)
+    days = max((end - today).days, 0)
+    S = price if price is not None else schwab_source.get_price(symbol)
+    chains = dict(chains or {})
+    for kind in {l["putCall"] for l in opts} - set(chains):
         chains[kind] = schwab_source.get_put_chain(symbol) if kind == "PUT" else schwab_source.get_call_chain(symbol)
 
-    T0 = max(days, 0.5) / 365.0          # expiry day itself still has hours left
     L = []
-    for leg in legs:
+    for leg in opts:
         q = _leg_quote(chains[leg["putCall"]], leg)
         is_put = leg["putCall"] == "PUT"
+        exp = date.fromisoformat(leg["expiration"])
+        ldays = max((exp - today).days, 0)
+        T0 = max(ldays, 0.5) / 365.0                  # expiry day itself still has hours left
         iv = q["iv"] or (implied_vol(q["mid"], S, leg["strike"], T0, is_put) if q["mid"] else None) or 0.5
         mid = q["mid"] if q["mid"] is not None else bs(S, leg["strike"], T0, iv, is_put)
         offset = mid - bs(S, leg["strike"], T0, iv, is_put)   # market vs model today
-        L.append({**leg, "isPut": is_put, "iv": iv, "mid": mid, "theta": q["theta"], "offset": offset})
+        L.append({**leg, "isPut": is_put, "exp": exp, "days": ldays, "iv": iv, "mid": mid,
+                  "theta": q["theta"], "offset": offset})
 
     units = min(abs(l["qty"]) for l in L)
 
-    def value(price: float, d: date) -> float:
-        """Position value in dollars (negative = what you'd pay to close)."""
-        left = max((exp - d).days, 0)
-        T = (left if left > 0 else 0) / 365.0
-        frac = (left / days) if days > 0 else 0.0
+    def opt_value(px: float, d: date) -> float:
+        """Options' value in dollars (negative = what you'd pay to close)."""
         v = 0.0
         for l in L:
-            px = bs(price, l["strike"], T, l["iv"], l["isPut"]) + l["offset"] * frac
-            v += l["qty"] * max(px, 0.0) * 100
+            left = max((l["exp"] - d).days, 0)
+            frac = (left / l["days"]) if l["days"] > 0 else 0.0
+            v += l["qty"] * max(bs(px, l["strike"], left / 365.0, l["iv"], l["isPut"]) + l["offset"] * frac, 0.0) * 100
         return v
 
-    open_cash = -sum(l["qty"] * l["avgPrice"] * 100 for l in L)     # + = credit taken
-    def pnl(price: float, d: date) -> float:
-        return value(price, d) + open_cash
+    open_opt = -sum(l["qty"] * l["avgPrice"] * 100 for l in L)      # + = credit taken
+    def pnl(px: float, d: date) -> float:
+        return opt_value(px, d) + open_opt + sum(st["qty"] * (px - st["avgPrice"]) for st in stock)
 
     now_val = sum(l["qty"] * l["mid"] * 100 for l in L)
-    pnl_now = now_val + open_cash
+    stock_now = sum(st["qty"] * (S - st["avgPrice"]) for st in stock)
+    pnl_now = now_val + open_opt + stock_now
 
-    # expiration payoff: max profit/loss and breakevens on a fine grid
+    # payoff at the first expiration: max profit/loss and breakevens
     ks = sorted({l["strike"] for l in L})
     hi_px = max(ks[-1], S) * 2.0
-    grid = sorted({*[hi_px * i / 800 for i in range(0, 801)], *ks, S})
-    at_exp = [(p, sum(l["qty"] * (max(0, l["strike"] - p) if l["isPut"] else max(0, p - l["strike"])) * 100 for l in L) + open_cash)
-              for p in grid]
-    vals = [v for _, v in at_exp]
-    lab = label(legs, shares)
-    net_calls = sum(l["qty"] for l in L if not l["isPut"])
-    max_profit = max(vals) if not (net_calls > 0) else None          # long calls: uncapped upside
-    # short calls: loss is uncapped, or (covered call) absorbed by the shares
-    max_loss = min(vals) if net_calls >= 0 else None
+    grid = sorted({*[hi_px * i / 400 for i in range(0, 401)], *ks, S})
+    at_end = [(p, pnl(p, end)) for p in grid]
+    vals = [v for _, v in at_end]
+    slope = (at_end[-1][1] - at_end[-2][1]) / max(at_end[-1][0] - at_end[-2][0], 1e-9)
+    # still moving ~$1+ per $1 at twice the price: uncapped (a stray long
+    # back-month option on a calendar drifts by cents, which is not)
+    max_profit = max(vals) if slope < 1.0 else None
+    max_loss = min(vals) if slope > -1.0 else None        # short calls uncapped, or covered by shares held elsewhere
     breakevens = []
-    for (p1, v1), (p2, v2) in zip(at_exp, at_exp[1:]):
+    for (p1, v1), (p2, v2) in zip(at_end, at_end[1:]):
         if (v1 < 0 <= v2) or (v1 >= 0 > v2):
             breakevens.append(round(p1 + (p2 - p1) * (0 - v1) / (v2 - v1), 2) if v2 != v1 else round(p1, 2))
 
@@ -184,8 +216,8 @@ def build(symbol: str, legs: list[dict], orders: list[dict], shares: int, today:
     else:
         theta_day = pnl(S, today + timedelta(days=1)) - pnl(S, today) if days > 0 else 0.0
 
-    # GTC close: the working order, else the 60% rule as a suggestion
-    credit_ps = open_cash / units / 100                              # per share, per spread
+    # GTC close of the options: the working order, else the 60% rule as a suggestion
+    credit_ps = open_opt / units / 100                              # per share, per spread
     order = match_close_order(legs, orders)
     if order:
         gtc = {"price": round(order["price"], 2), "source": "schwab", "duration": order.get("duration")}
@@ -194,7 +226,9 @@ def build(symbol: str, legs: list[dict], orders: list[dict], shares: int, today:
     else:
         gtc = None
     if gtc:
-        gtc["profit"] = round((credit_ps - gtc["price"]) * 100 * units, 2)
+        # a credit trade pays to close; a debit trade (calendar, long option) is paid to close
+        opt_profit = (credit_ps - gtc["price"]) if credit_ps > 0 else (credit_ps + gtc["price"])
+        gtc["profit"] = round(opt_profit * 100 * units + stock_now, 2)
         gtc["pctOfMax"] = round((credit_ps - gtc["price"]) / credit_ps * 100, 0) if credit_ps > 0 else None
 
     # curves
@@ -204,26 +238,21 @@ def build(symbol: str, legs: list[dict], orders: list[dict], shares: int, today:
     decay = [{"date": d.isoformat(), "flat": round(pnl(S, d), 2), "up": round(pnl(S + em, d), 2),
               "down": round(pnl(max(S - em, 0.01), d), 2)} for d in dates]
     decay[0].update(flat=round(pnl_now, 2))                          # today = the real quote
-    fill_date = None
     if gtc:
-        for pt in decay:
-            if pt["flat"] >= gtc["profit"]:
-                fill_date = pt["date"]
-                break
-        gtc["fillDateIfFlat"] = fill_date
+        gtc["fillDateIfFlat"] = next((pt["date"] for pt in decay if pt["flat"] >= gtc["profit"]), None)
 
     lo, hi = max(0.01, min(S - 2.5 * em, ks[0] - 0.1 * S)), max(S + 2.5 * em, ks[-1] + 0.1 * S)
     prices = [lo + (hi - lo) * i / 60 for i in range(61)]
     halfway = today + timedelta(days=days // 2)
     curve = [{"price": round(p, 2), "today": round(pnl(p, today), 2), "half": round(pnl(p, halfway), 2),
-              "expiry": round(pnl(p, exp), 2)} for p in prices]
+              "expiry": round(pnl(p, end), 2)} for p in prices]
 
-    er = None
     try:
         er = earnings_av.lookup(symbol)
     except Exception:
         er = None
 
+    lab = label(legs, shares)
     collateral = None
     if lab == "Cash-secured put":
         collateral = L[0]["strike"] * 100 * abs(L[0]["qty"])
@@ -232,22 +261,77 @@ def build(symbol: str, legs: list[dict], orders: list[dict], shares: int, today:
     elif max_loss is not None and max_loss < 0:
         collateral = -max_loss
 
+    out_legs = [{"putCall": l["putCall"], "strike": l["strike"], "qty": l["qty"], "expiration": l["expiration"],
+                 "avgPrice": l["avgPrice"], "mid": round(l["mid"], 2), "iv": round(l["iv"] * 100, 1)} for l in L]
+    out_legs += [{"putCall": "STOCK", "qty": st["qty"], "avgPrice": st["avgPrice"]} for st in stock]
     return {
-        "symbol": symbol, "label": lab, "expiration": exp.isoformat(), "dte": days, "price": round(S, 2),
-        "units": units,
-        "legs": [{"putCall": l["putCall"], "strike": l["strike"], "qty": l["qty"], "avgPrice": l["avgPrice"],
-                  "mid": round(l["mid"], 2), "iv": round(l["iv"] * 100, 1)} for l in L],
-        "credit": round(open_cash, 2), "creditPerShare": round(credit_ps, 2),
+        "symbol": symbol, "label": lab, "expiration": end.isoformat(), "lastExpiration": last.isoformat(),
+        "dte": days, "price": round(S, 2), "units": units, "legs": out_legs,
+        "credit": round(open_opt, 2), "creditPerShare": round(credit_ps, 2), "stockPnl": round(stock_now, 2),
         "closeNow": round(-now_val, 2), "pnlNow": round(pnl_now, 2),
         "pctOfMax": round(pnl_now / max_profit * 100, 0) if max_profit and max_profit > 0 else None,
         "maxProfit": round(max_profit, 2) if max_profit is not None else None,
         "maxLoss": round(max_loss, 2) if max_loss is not None else None,
         "breakevens": breakevens, "thetaPerDay": round(theta_day, 2),
-        "returnOnRisk": round(open_cash / collateral * 100, 1) if collateral and open_cash > 0 else None,
+        "returnOnRisk": round(open_opt / collateral * 100, 1) if collateral and open_opt > 0 else None,
         "expectedMove": round(em, 2), "gtc": gtc,
-        "earnings": er.isoformat() if er and today <= er <= exp else None,
+        "earnings": er.isoformat() if er and today <= er <= last else None,
         "decay": decay, "curve": curve, "halfwayDate": halfway.isoformat(),
     }
+
+
+def get_chain(symbol: str) -> dict:
+    """Both sides of the chain for the tester: price, expirations, and per
+    strike the bid/ask/mid/delta/IV of the put and the call."""
+    symbol = symbol.upper()
+    S = schwab_source.get_price(symbol)
+    puts, calls = schwab_source.get_put_chain(symbol), schwab_source.get_call_chain(symbol)
+    today = date.today()
+    rows = {}
+    for exp in sorted(set(puts) | set(calls)):
+        by_k: dict[float, dict] = {}
+        for side, ch in (("put", puts), ("call", calls)):
+            df = ch.get(exp)
+            if df is None:
+                continue
+            for _, r in df.iterrows():
+                bid, ask = float(r.get("bid") or 0), float(r.get("ask") or 0)
+                mid = (bid + ask) / 2 if bid > 0 and ask > 0 else float(r.get("lastPrice") or 0)
+                d = r.get("delta")
+                iv = r.get("impliedVolatility")
+                by_k.setdefault(float(r["strike"]), {"strike": float(r["strike"])})[side] = {
+                    "bid": round(bid, 2), "ask": round(ask, 2), "mid": round(mid, 2),
+                    "delta": round(float(d), 3) if d is not None and d == d else None,
+                    "iv": round(float(iv) * 100, 1) if iv is not None and iv == iv else None}
+        rows[exp] = [by_k[k] for k in sorted(by_k)]
+    return {"symbol": symbol, "price": round(S, 2),
+            "expirations": [{"date": e, "dte": (date.fromisoformat(e) - today).days} for e in rows],
+            "rows": rows}
+
+
+def test_strategy(symbol: str, legs: list[dict]) -> dict:
+    """Price a strategy you haven't placed: legs [{putCall, qty, strike,
+    expiration, price}] where price is your expected fill per share."""
+    symbol = symbol.upper()
+    clean = []
+    for l in legs:
+        pc = str(l.get("putCall", "")).upper()
+        q = int(l.get("qty") or 0)
+        if q == 0:
+            continue
+        if pc == "STOCK":
+            clean.append({"putCall": "STOCK", "qty": q, "avgPrice": float(l.get("price") or 0)})
+        elif pc in ("PUT", "CALL"):
+            clean.append({"putCall": pc, "qty": q, "strike": float(l["strike"]), "expiration": l["expiration"],
+                          "avgPrice": float(l.get("price") or 0), "occ": ""})
+    try:
+        S = schwab_source.get_price(symbol)
+        for st in clean:
+            if st["putCall"] == "STOCK" and not st["avgPrice"]:
+                st["avgPrice"] = S
+        return build(symbol, clean, [], 0, price=S)
+    except Exception as exc:
+        return {"symbol": symbol, "error": str(exc)}
 
 
 def get_pnl() -> dict:
