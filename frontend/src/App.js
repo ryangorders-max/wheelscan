@@ -2069,21 +2069,100 @@ function LineChart({ xs, series, xFmt, yFmt, hlines = [], vlines = [], dots = []
   );
 }
 
+// Client-side copy of the backend's pricing so the IV slider and the table
+// redraw instantly: Black-Scholes per leg, pinned to today's mid (the
+// market-vs-model gap today shrinks to zero by each leg's expiry).
+const RATE = 0.045;
+function ncdf(x) {
+  const t = 1 / (1 + 0.3275911 * Math.abs(x) / Math.SQRT2);
+  const erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x / 2);
+  return x >= 0 ? 0.5 * (1 + erf) : 0.5 * (1 - erf);
+}
+function bsPrice(S, K, T, sig, isPut) {
+  if (T <= 0 || sig <= 0 || S <= 0) return isPut ? Math.max(0, K - S) : Math.max(0, S - K);
+  const sq = sig * Math.sqrt(T), d1 = (Math.log(S / K) + (RATE + sig * sig / 2) * T) / sq, d2 = d1 - sq;
+  return isPut ? K * Math.exp(-RATE * T) * ncdf(-d2) - S * ncdf(-d1) : S * ncdf(d1) - K * Math.exp(-RATE * T) * ncdf(d2);
+}
+const dayMs = 86400000, isoDay = iso => Date.parse(iso + 'T00:00:00Z');
+function makeModel(s, ivMult) {
+  const t0 = isoDay(s.decay[0].date);
+  const opts = s.legs.filter(l => l.putCall !== 'STOCK').map(l => {
+    const days = Math.max(Math.round((isoDay(l.expiration) - t0) / dayMs), 0);
+    const iv = (l.iv || 50) / 100, isPut = l.putCall === 'PUT';
+    const offset = l.mid - bsPrice(s.price, l.strike, Math.max(days, 0.5) / 365, iv, isPut);
+    return { ...l, days, iv, isPut, offset };
+  });
+  const stock = s.legs.filter(l => l.putCall === 'STOCK');
+  return (px, day) => {   // P/L in dollars at stock price px, `day` days from today
+    let v = 0;
+    for (const l of opts) {
+      const left = Math.max(l.days - day, 0), frac = l.days > 0 ? left / l.days : 0;
+      v += l.qty * (Math.max(bsPrice(px, l.strike, left / 365, l.iv * ivMult, l.isPut) + l.offset * frac, 0) - l.avgPrice) * 100;
+    }
+    for (const st of stock) v += st.qty * (px - st.avgPrice);
+    return v;
+  };
+}
+
+function PnlTable({ s, model, rangePct }) {
+  const nDays = s.decay.length - 1;
+  const cols = [...new Set(Array.from({ length: Math.min(7, nDays + 1) }, (_, i) =>
+    Math.round(i * nDays / Math.max(Math.min(6, nDays), 1))))];
+  const N = 15, lo = s.price * (1 - rangePct / 100), hi = s.price * (1 + rangePct / 100);
+  const step = (hi - lo) / (N - 1);
+  const prices = Array.from({ length: N }, (_, i) => hi - i * step);
+  const nowRow = prices.reduce((b, p, i) => (Math.abs(p - s.price) < Math.abs(prices[b] - s.price) ? i : b), 0);
+  const grid = prices.map(p => cols.map(d => model(p, d)));
+  const maxAbs = Math.max(1, ...grid.flat().map(Math.abs));
+  const cellBg = v => v >= 0 ? `rgba(22,163,74,${0.15 + 0.75 * Math.min(v / maxAbs, 1)})` : `rgba(220,38,38,${0.15 + 0.75 * Math.min(-v / maxAbs, 1)})`;
+  return (
+    <div className="overflow-x-auto -mx-1">
+      <table className="w-full text-[11px] font-mono border-collapse">
+        <thead><tr>
+          <th className="text-left text-gray-500 font-normal px-1 py-1">price</th>
+          {cols.map(d => <th key={d} className="text-gray-400 font-normal px-1 py-1 text-right">{d === 0 ? 'today' : shortDate(s.decay[d].date)}</th>)}
+        </tr></thead>
+        <tbody>
+          {prices.map((p, r) => (
+            <tr key={r} className={r === nowRow ? 'outline outline-1 outline-dashed outline-blue-400' : ''}>
+              <td className="px-1 py-0.5 whitespace-nowrap text-gray-200">${p.toFixed(p < 20 ? 2 : 1)}
+                <span className="text-gray-500"> {((p / s.price - 1) * 100).toFixed(0)}%</span></td>
+              {grid[r].map((v, c) => (
+                <td key={c} className="px-1 py-0.5 text-right text-white" style={{ background: cellBg(v) }}>
+                  {v >= 0 ? '+' : '−'}{Math.abs(v) >= 1000 ? `${(Math.abs(v) / 1000).toFixed(1)}k` : Math.abs(v).toFixed(0)}</td>))}
+            </tr>))}
+        </tbody>
+      </table>
+      <div className="text-[10px] text-gray-500 mt-1">P/L in dollars for the whole position · dashed row = today's price</div>
+    </div>
+  );
+}
+
 function StrategyCard({ s, test = false }) {
   const [gtcIn, setGtcIn] = useState('');
+  const [view, setView]   = useState('charts');
+  const [ivMult, setIvMult] = useState(1);
+  const [rangePct, setRangePct] = useState(25);
+  const model = React.useMemo(() => (s.error ? null : makeModel(s, ivMult)), [s, ivMult]);
   if (s.error) return (
     <div className="bg-gray-900 border border-gray-800 rounded-xl p-4 text-sm text-red-400">{s.symbol} {s.expiration}: {s.error}</div>);
-  const days = s.decay.map((_, i) => i);
-  const dateAt = i => s.decay[i].date;
+  // the curves, redrawn from the client model so the IV slider moves them
+  const em = s.expectedMove * ivMult;
+  const decay = s.decay.map((p, i) => ({ date: p.date, flat: model(s.price, i), up: model(s.price + em, i), down: model(Math.max(s.price - em, 0.01), i) }));
+  const halfDay = Math.round((isoDay(s.halfwayDate) - isoDay(s.decay[0].date)) / dayMs);
+  const curve = s.curve.map(p => ({ price: p.price, today: model(p.price, 0), half: model(p.price, halfDay), expiry: model(p.price, s.decay.length - 1) }));
+  const days = decay.map((_, i) => i);
+  const dateAt = i => decay[i].date;
   // What-if GTC price typed here (per share, per spread); otherwise Schwab's order or the 60% rule.
   const gtcPx = gtcIn !== '' && !isNaN(Number(gtcIn)) ? Number(gtcIn) : s.gtc?.price;
   // credit trades pay to close; debit trades (calendars, long options) get paid to close
   const gtcProfit = gtcPx != null
     ? (s.creditPerShare > 0 ? s.creditPerShare - gtcPx : s.creditPerShare + gtcPx) * 100 * s.units + (s.stockPnl || 0)
     : null;
-  const fillIdx = gtcProfit != null ? s.decay.findIndex(p => p.flat >= gtcProfit - 0.005) : -1;
+  const fillIdx = gtcProfit != null ? decay.findIndex(p => p.flat >= gtcProfit - 0.005) : -1;
   const fillDate = fillIdx >= 0 ? dateAt(fillIdx) : null;
-  const erIdx = s.earnings ? s.decay.findIndex(p => p.date === s.earnings) : -1;
+  const erIdx = s.earnings ? decay.findIndex(p => p.date === s.earnings) : -1;
+  const avgIv = s.legs.filter(l => l.iv).reduce((a, l, _, arr) => a + l.iv / arr.length, 0);
   const up = s.pnlNow >= 0;
   const multiExp = new Set(s.legs.filter(l => l.expiration).map(l => l.expiration)).size > 1;
   const legs = s.legs.map(l => l.putCall === 'STOCK'
@@ -2141,30 +2220,49 @@ function StrategyCard({ s, test = false }) {
         </label>
       </div>
 
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+        <div className="flex rounded-md overflow-hidden border border-gray-700">
+          {['charts', 'table'].map(v => (
+            <button key={v} onClick={() => setView(v)}
+              className={`px-3 py-1 capitalize ${view === v ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-400'}`}>{v}</button>))}
+        </div>
+        <label className="flex items-center gap-2 text-gray-400" title="What if implied volatility moves? x1 = today's">
+          IV {Math.round(avgIv * ivMult)}% <span className="text-gray-600">×{ivMult.toFixed(1)}</span>
+          <input type="range" min="0.5" max="2" step="0.1" value={ivMult} onChange={e => setIvMult(Number(e.target.value))} className="w-24 accent-indigo-500" />
+          {ivMult !== 1 && <button onClick={() => setIvMult(1)} className="text-gray-500 underline">reset</button>}
+        </label>
+        {view === 'table' && (
+          <label className="flex items-center gap-2 text-gray-400">range ±{rangePct}%
+            <input type="range" min="5" max="50" step="5" value={rangePct} onChange={e => setRangePct(Number(e.target.value))} className="w-24 accent-indigo-500" />
+          </label>)}
+      </div>
+
+      {view === 'table' ? <PnlTable s={s} model={model} rangePct={rangePct} /> : <>
       <div>
         <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1">Theta decay · P/L by date</div>
         <LineChart xs={days} xFmt={i => shortDate(dateAt(i))} yFmt={money}
           series={[
-            { key: 'flat', name: `flat $${s.price}`, values: s.decay.map(p => p.flat), color: '#a5b4fc', width: 2.5 },
-            { key: 'up', name: `+1σ`, values: s.decay.map(p => p.up), color: '#4ade80', dash: '6 4', width: 1.5 },
-            { key: 'down', name: `−1σ`, values: s.decay.map(p => p.down), color: '#f87171', dash: '6 4', width: 1.5 },
+            { key: 'flat', name: `flat $${s.price}`, values: decay.map(p => p.flat), color: '#a5b4fc', width: 2.5 },
+            { key: 'up', name: `+1σ`, values: decay.map(p => p.up), color: '#4ade80', dash: '6 4', width: 1.5 },
+            { key: 'down', name: `−1σ`, values: decay.map(p => p.down), color: '#f87171', dash: '6 4', width: 1.5 },
           ]}
           hlines={gtcProfit != null ? [{ y: gtcProfit, color: '#facc15', label: `close +${money(gtcProfit)}` }] : []}
           vlines={erIdx >= 0 ? [{ x: erIdx, color: '#fb923c', label: 'ER' }] : []}
-          dots={fillIdx >= 0 ? [{ x: fillIdx, y: s.decay[fillIdx].flat, color: '#facc15' }] : []} />
+          dots={fillIdx >= 0 ? [{ x: fillIdx, y: decay[fillIdx].flat, color: '#facc15' }] : []} />
       </div>
 
       <div>
         <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1">P/L by stock price</div>
-        <LineChart xs={s.curve.map(p => p.price)} xFmt={p => `$${p.toFixed(p < 20 ? 2 : 0)}`} yFmt={money}
+        <LineChart xs={curve.map(p => p.price)} xFmt={p => `$${p.toFixed(p < 20 ? 2 : 0)}`} yFmt={money}
           series={[
-            { key: 'today', name: 'today', values: s.curve.map(p => p.today), color: '#a5b4fc', width: 2 },
-            { key: 'half', name: shortDate(s.halfwayDate), values: s.curve.map(p => p.half), color: '#9ca3af', dash: '6 4', width: 1.5 },
-            { key: 'expiry', name: 'expiry', values: s.curve.map(p => p.expiry), color: '#f9fafb', width: 2 },
+            { key: 'today', name: 'today', values: curve.map(p => p.today), color: '#a5b4fc', width: 2 },
+            { key: 'half', name: shortDate(s.halfwayDate), values: curve.map(p => p.half), color: '#9ca3af', dash: '6 4', width: 1.5 },
+            { key: 'expiry', name: 'expiry', values: curve.map(p => p.expiry), color: '#f9fafb', width: 2 },
           ]}
           vlines={[{ x: s.price, color: '#60a5fa', label: 'now' }, ...s.breakevens.map(b => ({ x: b, color: '#6b7280', label: 'BE' }))]}
           hlines={gtcProfit != null ? [{ y: gtcProfit, color: '#facc15' }] : []} />
       </div>
+      </>}
     </div>
   );
 }
