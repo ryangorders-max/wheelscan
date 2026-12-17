@@ -17,6 +17,7 @@ from rolls import get_rolls
 from watch import get_watch, default_symbols
 import positions
 import pnl
+from news import get_news
 from fundamentals import get_fundamentals
 from exposure import get_exposure
 import schwab_source
@@ -290,6 +291,12 @@ def exposure():
 def fundamentals(symbol: str):
     """Key fundamentals for the watchlist card (Schwab, yfinance fallback; 6h cache)."""
     return get_fundamentals(symbol)
+
+
+@app.get("/news/{symbol}")
+def news(symbol: str):
+    """Five newest headlines for the watchlist card (Yahoo; 30 min cache)."""
+    return get_news(symbol)
 
 
 @app.get("/watch")

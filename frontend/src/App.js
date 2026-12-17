@@ -2981,6 +2981,41 @@ function AnalystBlock({ a, price }) {
   );
 }
 
+// Five newest headlines (Yahoo, cached 30 min server-side), under the fundamentals.
+function ago(iso) {
+  if (!iso) return '';
+  const m = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
+  if (m < 60) return `${m}m ago`;
+  if (m < 48 * 60) return `${Math.round(m / 60)}h ago`;
+  return `${Math.round(m / 1440)}d ago`;
+}
+
+function NewsList({ sym }) {
+  const [d, setD] = useState(null);
+  useEffect(() => {
+    let live = true;
+    fetch(`${API}/news/${sym}`).then(r => r.json()).then(x => live && setD(x)).catch(e => live && setD({ items: [], error: e.message }));
+    return () => { live = false; };
+  }, [sym]);
+  if (!d) return <div className="text-[11px] text-gray-600 mt-3">Loading headlines…</div>;
+  return (
+    <div className="mt-3 border-t border-gray-800 pt-2">
+      <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-1">News</div>
+      {d.items.length === 0
+        ? <div className="text-[11px] text-gray-600">{d.error ? "Couldn't load headlines" : 'No recent headlines'}</div>
+        : <ul className="flex flex-col gap-1.5">
+            {d.items.map((n, i) => (
+              <li key={i}>
+                <a href={n.url} target="_blank" rel="noopener noreferrer" className="block text-xs text-gray-200 hover:text-indigo-300 leading-snug">
+                  {n.title}
+                  <span className="block text-[10px] text-gray-500">{[n.source, ago(n.published)].filter(Boolean).join(' · ')}</span>
+                </a>
+              </li>))}
+          </ul>}
+    </div>
+  );
+}
+
 function FundCard({ sym, price }) {
   const [f, setF] = useState(null);
   useEffect(() => {
@@ -3217,6 +3252,7 @@ function WatchTab() {
                     </div>
                     <EntryEditor key={sym + (tgt ?? '')} target={tgt} onSave={v => saveTarget(sym, v).catch(() => {})} />
                     <FundCard sym={sym} price={q?.last} />
+                    <NewsList sym={sym} />
                   </div>)}
               </div>);
           })}
