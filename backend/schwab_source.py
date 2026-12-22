@@ -132,6 +132,42 @@ def _position_rows(data) -> list[dict]:
     return rows
 
 
+def get_balances() -> dict:
+    """Balances for the linked Schwab account(s), summed, from the same
+    /positions payload: {netCash, netLiq, availableFunds, maintenance}.
+
+    netCash is thinkorswim's "Cash & Sweep Vehicle": cash + money market +
+    margin balance (negative when borrowing). Unlike available funds, it
+    excludes borrowing room. A figure Schwab doesn't send comes back None."""
+    data = _get("/positions")
+    accts = data if isinstance(data, list) else [data]
+    blocks = [((a.get("securitiesAccount") or a).get("currentBalances") or {})
+              for a in accts if isinstance(a, dict)]
+    blocks = [b for b in blocks if b]
+    if not blocks:
+        raise SchwabUnavailable("Schwab sent no balances for this account")
+
+    def first(b, *keys):
+        return next((_num(b[k]) for k in keys if b.get(k) is not None), None)
+
+    def total(vals):
+        vals = list(vals)
+        return None if any(v is None for v in vals) else round(sum(vals), 2)
+
+    def net_cash(b):
+        cash = first(b, "cashBalance", "totalCash")
+        if cash is None:
+            return None
+        return cash + (first(b, "moneyMarketFund") or 0) + (first(b, "marginBalance") or 0)
+
+    return {
+        "netCash": total(net_cash(b) for b in blocks),
+        "netLiq": total(first(b, "liquidationValue", "equity") for b in blocks),
+        "availableFunds": total(first(b, "availableFunds", "cashAvailableForTrading") for b in blocks),
+        "maintenance": total(first(b, "maintenanceRequirement") or 0 for b in blocks),
+    }
+
+
 def get_option_positions() -> list[dict]:
     """Open SHORT option positions in the linked Schwab account, via the proxy's
     /positions. [{symbol, putCall, strike, expiration, qty, openPremium, broker}]"""

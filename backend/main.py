@@ -20,6 +20,7 @@ import pnl
 from news import get_news
 from fundamentals import get_fundamentals
 from exposure import get_exposure
+from balances import get_balance_card
 import schwab_source
 
 BASE_DIR           = Path(__file__).parent
@@ -285,6 +286,12 @@ def rolls(req: RollRequest):
 def exposure():
     """Capital by name, sector and quality grade: shares at market + put collateral."""
     return get_exposure(positions.with_positions(read_config()), QUALITY_PATH)
+
+
+@app.get("/balances")
+def balances():
+    """Schwab net cash vs. the cost if every short put were assigned. Read-only."""
+    return get_balance_card()
 
 
 @app.get("/fundamentals/{symbol}")

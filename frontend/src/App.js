@@ -1787,6 +1787,63 @@ function TrendCell({ row }) {
   );
 }
 
+// ─── BALANCES ────────────────────────────────────────────────────────────────
+// Real cash (no borrowing room) against the bill if every short put is assigned.
+function BalanceCard() {
+  const [d, setD]       = useState(null);
+  const [err, setErr]   = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setBusy(true);
+    try {
+      const r = await fetch(`${API}/balances`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const j = await r.json();
+      if (j.error) throw new Error(j.error);
+      setD(j); setErr('');
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(false); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  const usd = v => v == null ? '—' : `${v < 0 ? '-' : ''}$${Math.abs(Math.round(v)).toLocaleString('en-US')}`;
+  const tone = v => v == null ? 'text-gray-100' : v < 0 ? 'text-red-400' : 'text-green-300';
+  const after = d?.cashAfterAssignment;
+  const Stat = ({ label, value, color = 'text-gray-100' }) => (
+    <div><div className="text-[11px] text-gray-500">{label}</div><div className={`font-mono text-base ${color}`}>{value}</div></div>);
+
+  return (
+    <div className="mb-6 bg-gray-900 border border-gray-700 rounded-xl p-4">
+      <div className="flex items-start justify-between gap-3 mb-3">
+        <div>
+          <h3 className="text-sm font-semibold text-gray-200">Cash check</h3>
+          <p className="text-xs text-gray-500">Schwab only. Real cash against what your short puts would cost if assigned.</p>
+        </div>
+        <button onClick={load} disabled={busy} aria-label="Refresh balances" className="px-3 py-1 bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-white text-xs rounded">{busy ? '…' : '↻'}</button>
+      </div>
+      {err && <p className="text-red-400 text-xs mb-2">Couldn't load balances ({err}).{d ? ' Showing the last ones loaded.' : ''}</p>}
+      {d && (<>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-3">
+          <Stat label="Real cash" value={usd(d.netCash)} color={tone(d.netCash)} />
+          <Stat label="If all puts assigned" value={usd(d.putCost)} />
+          <Stat label="Cash after" value={usd(after)} color={tone(after)} />
+          <Stat label="Net liq" value={usd(d.netLiq)} />
+        </div>
+        {after != null && d.puts.length > 0 && (
+          <p className={`text-xs mb-2 ${after < 0 ? 'text-orange-300' : 'text-green-300'}`}>
+            {after < 0 ? `⚠ ${usd(-after)} short of cash-secured. Assignment would go on margin.` : 'Your puts are fully cash-secured.'}
+          </p>)}
+        {d.puts.map((p, i) => (
+          <div key={i} className="flex justify-between gap-3 text-xs font-mono text-gray-400">
+            <span>{p.symbol} ${p.strike}{p.longStrike != null ? `/${p.longStrike}` : ''} put ×{p.qty} · {p.expiration}</span><span>{usd(p.cost)}</span>
+          </div>))}
+        <p className="text-[11px] text-gray-500 mt-2">Available funds {usd(d.availableFunds)} includes borrowing room. Maintenance requirement {usd(d.maintenance)}.</p>
+      </>)}
+    </div>
+  );
+}
+
 // ─── EXPOSURE ────────────────────────────────────────────────────────────────
 // Capital by name, sector and quality grade: shares at market value plus cash
 // committed to short puts. Percent of what's deployed here, not the account.
@@ -2633,6 +2690,7 @@ function PositionsTab() {
       {schwabErr && <p className="text-xs text-yellow-500 mb-1">Couldn't reach Schwab for share positions ({schwabErr}), so typed share counts are shown.</p>}
       <p className="text-xs text-gray-700 mb-5">Positions persist across redeploys as long as a Railway volume is attached to this service. Without one, edits still live in the running container and reset to <code className="text-gray-600">config.default.json</code> on the next deploy.</p>
 
+      <BalanceCard />
       <ExposureBoard />
       <CoveredCallBoard positionCount={view.filter(w => w.costBasis && (w.shares ?? 0) >= 100).length} />
       <RollBoard />
