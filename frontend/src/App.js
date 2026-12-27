@@ -3363,6 +3363,240 @@ function WatchTab() {
   );
 }
 
+// ─── CONGRESS TAB ────────────────────────────────────────────────────────────
+// All from Bargo (one feed); "My names" is the same feed filtered to what you watch or hold.
+const amt = v => v == null ? '?' : v >= 1e6 ? `$${+(v / 1e6).toFixed(1)}M` : `$${Math.round(v / 1000)}K`;
+const PARTY = { D: 'text-blue-400', R: 'text-red-400' };
+
+function CongressRow({ t, onSymbol }) {
+  const tone = t.side === 'BUY' ? 'text-green-400' : t.side === 'SELL' ? 'text-red-400' : 'text-gray-400';
+  const edge = t.side === 'BUY' ? 'border-l-green-500' : t.side === 'SELL' ? 'border-l-red-500' : 'border-l-gray-600';
+  return (
+    <div className={`bg-gray-900 border border-gray-800 border-l-2 rounded-lg px-3 py-2 ${edge}`}>
+      <div className="flex items-baseline gap-2">
+        <button onClick={() => onSymbol(t.symbol)} className="font-semibold text-white">{t.symbol}</button>
+        <span className={`text-xs font-semibold ${tone}`}>{t.side}</span>
+        {t.held && <span className="text-[10px] px-1.5 rounded bg-indigo-900 text-indigo-300">you hold</span>}
+        <span className={`ml-auto font-mono text-sm ${t.large ? 'text-yellow-300' : 'text-gray-300'}`}>{amt(t.min)}–{amt(t.max)}</span>
+      </div>
+      <div className="text-sm text-gray-300">
+        {t.member}{' '}
+        <span className="text-xs text-gray-500">
+          {t.party && <span className={PARTY[t.party]}>{t.party}</span>}{t.party && t.state ? '-' : ''}{t.state} · {t.chamber}{t.owner && String(t.owner).toLowerCase() !== 'self' ? ` · ${t.owner}` : ''}
+        </span>
+      </div>
+      <div className="text-[11px] text-gray-500">
+        Traded {t.traded} · filed {t.filed} · <span className={t.late ? 'text-orange-400' : ''}>{t.lagDays} days later{t.late ? ', past the 45-day limit' : ''}</span>
+      </div>
+      {/\boption|\bcall|\bput/i.test(t.asset || '') && <div className="text-[11px] text-gray-400">{t.asset}</div>}
+    </div>
+  );
+}
+
+function CongressActivity({ items, days, onPick }) {
+  const [all, setAll] = useState(false);
+  if (!items.length) return null;
+  const count = m => [m.buys && `${m.buys} buy${m.buys > 1 ? 's' : ''}`, m.sells && `${m.sells} sell${m.sells > 1 ? 's' : ''}`].filter(Boolean).join(', ');
+  return (
+    <div className="bg-gray-900 border border-gray-800 rounded-xl p-3">
+      <div className="text-[11px] uppercase tracking-wide text-gray-500 mb-2">Traded more than once in {days} days</div>
+      <div className="flex flex-col gap-2">
+        {(all ? items : items.slice(0, 4)).map(a => (
+          <button key={a.symbol} onClick={() => onPick(a.symbol)} className="text-left">
+            <span className="flex items-baseline gap-2 text-sm">
+              <span className="font-semibold text-white">{a.symbol}</span>
+              {a.held && <span className="text-[10px] px-1.5 rounded bg-indigo-900 text-indigo-300">you hold</span>}
+              <span className={a.members.length > 1 ? 'text-gray-200' : 'text-gray-500'}>{a.members.length} member{a.members.length > 1 ? 's' : ''}</span>
+              <span className="ml-auto font-mono text-xs">
+                <span className="text-green-400">{a.buys} buy{a.buys === 1 ? '' : 's'}</span>{' / '}<span className="text-red-400">{a.sells} sell{a.sells === 1 ? '' : 's'}</span>
+              </span>
+            </span>
+            <span className="block text-[11px] text-gray-500">
+              {a.members.slice(0, 4).map(m => `${m.name} (${count(m)})`).join(' · ')}{a.members.length > 4 ? ` · +${a.members.length - 4} more` : ''}
+            </span>
+          </button>))}
+      </div>
+      {items.length > 4 && <button onClick={() => setAll(x => !x)} className="text-xs text-indigo-300 mt-2">{all ? 'Show fewer' : `Show all ${items.length}`}</button>}
+    </div>
+  );
+}
+
+function CongressTab() {
+  const [scope, setScope] = useState('mine');   // mine | market
+  const [data,  setData]  = useState({});
+  const [err,   setErr]   = useState('');
+  const [side,  setSide]  = useState('ALL');
+  const [big,   setBig]   = useState(false);
+  const [held,  setHeld]  = useState(null);     // null | 'only' | 'hide'
+  const [sym,   setSym]   = useState(null);
+  const [shown, setShown] = useState(60);
+  const market = scope === 'market';
+  const d = data[scope];
+
+  const load = useCallback(() => fetch(`${API}/congress${scope === 'market' ? '/market' : ''}`)
+    .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+    .then(x => { setData(o => ({ ...o, [scope]: x })); setErr(''); }).catch(e => setErr(e.message)), [scope]);
+  useEffect(() => { load(); }, [load]);
+  // while the backend is filling its cache, pick up new rows as they land
+  useEffect(() => {
+    if (!d?.refreshing) return undefined;
+    const t = setTimeout(load, 8000);
+    return () => clearTimeout(t);
+  }, [d, load]);
+  useEffect(() => { setShown(60); }, [scope, side, big, held, sym]);
+
+  function pickScope(s) {
+    setScope(s); setSym(null); setSide('ALL');
+    setBig(s === 'market'); setHeld(s === 'market' ? 'hide' : null);   // market opens on big trades you don't hold
+  }
+  // picking a name shows all of its trades, whatever the filters were
+  function pickSymbol(s) { setSym(s); setSide('ALL'); setBig(false); setHeld(null); }
+
+  const rows = (d?.trades || []).filter(t => (side === 'ALL' || t.side === side) && (!big || t.large)
+    && (!held || (held === 'only' ? t.held : !t.held)) && (!sym || t.symbol === sym));
+  const chip = (on, label, fn) => (
+    <button key={label} onClick={fn} aria-pressed={on}
+      className={`px-2.5 py-1 rounded text-xs ${on ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-400'}`}>{label}</button>);
+  const setup = d && !d.configured;
+  return (
+    <div className="flex-1 w-full max-w-4xl mx-auto px-3 py-3 flex flex-col gap-3">
+      <div className="flex gap-1.5">
+        {[['mine', 'My names'], ['market', 'Whole market']].map(([k, l]) => (
+          <button key={k} onClick={() => pickScope(k)} aria-pressed={scope === k}
+            className={`flex-1 py-2 rounded-lg text-sm font-medium ${scope === k ? 'bg-indigo-600 text-white' : 'bg-gray-800 text-gray-400'}`}>{l}</button>))}
+      </div>
+      <div className="text-xs text-gray-500">
+        {market
+          ? <>Trades made in the last {d?.days ?? 90} days by any member of Congress. </>
+          : <>Trades by members of Congress and their families in names you watch or hold, made in the last {d?.days ?? 90} days. </>}
+        Data: <a href="https://www.bargo.ai" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline">Bargo</a>.
+        Filings can come 45 days or more after the trade, so treat this as context, not an entry signal.
+      </div>
+      {setup && (
+        <div className="text-sm text-gray-300 bg-gray-900 border border-gray-800 rounded-xl p-3">
+          This tab needs a free Bargo key. Get one at <a href="https://www.bargo.ai/free-apis/dash" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline">bargo.ai/free-apis/dash</a>,
+          then add it in Railway on the wheelscan service as <span className="font-mono text-xs">BARGO_API_KEY</span>.
+        </div>)}
+      {(err || d?.error) && <div className="text-sm text-yellow-500">Couldn't refresh: {err || d.error}</div>}
+      {!d && !err && <div className="text-sm text-gray-500">Loading…</div>}
+      {d && !setup && !sym && <CongressActivity key={scope} items={d.activity} days={d.activityDays} onPick={pickSymbol} />}
+      {d && !setup && (
+        <div className="flex flex-wrap gap-1.5">
+          {chip(side === 'ALL', 'All', () => setSide('ALL'))}
+          {chip(side === 'BUY', 'Buys', () => setSide('BUY'))}
+          {chip(side === 'SELL', 'Sells', () => setSide('SELL'))}
+          <span className="w-2" />
+          {chip(big, '$50K+', () => setBig(x => !x))}
+          {market
+            ? chip(held === 'hide', "Don't hold", () => setHeld(h => (h ? null : 'hide')))
+            : chip(held === 'only', 'I hold', () => setHeld(h => (h ? null : 'only')))}
+          {sym && chip(true, `${sym} ✕`, () => pickScope(scope))}
+        </div>)}
+      {d && !setup && rows.length === 0 && (
+        <div className="text-sm text-gray-500">
+          {d.loaded === 0 ? 'Fetching the first filings now. This fills in over a few days.' : 'No filings match.'}</div>)}
+      <div className="flex flex-col gap-2">
+        {rows.slice(0, shown).map((t, i) => <CongressRow key={i} t={t} onSymbol={pickSymbol} />)}
+      </div>
+      {rows.length > shown && <button onClick={() => setShown(n => n + 60)} className="py-2 rounded-lg bg-gray-800 text-sm text-gray-300">Show more ({rows.length - shown} left)</button>}
+      {d && !setup && (
+        <div className="text-[11px] text-gray-600">
+          {d.loaded.toLocaleString()} trades loaded{d.complete ? `, last full pass ${d.asOf}` : '. First full pass still running, so counts will rise'}.
+          {market
+            ? ' Without a filter, the list shows $50K+ trades plus everything in the names above.'
+            : ` ${d.symbolsWithTrades} of your ${d.symbolsTotal} names have trades in the window.`}
+          {d.refreshing && ' Updating…'}
+        </div>)}
+    </div>
+  );
+}
+
+// ─── MEMO TAB ────────────────────────────────────────────────────────────────
+function MemoTab() {
+  const [theme, setTheme] = useState('');
+  const [memos, setMemos] = useState(null);
+  const [idx,   setIdx]   = useState(0);
+  const [busy,  setBusy]  = useState(false);
+  const [secs,  setSecs]  = useState(0);
+  const [err,   setErr]   = useState('');
+  const load = useCallback(() => fetch(`${API}/memo/history`)
+    .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+    .then(h => { setMemos(h); setIdx(0); }), []);
+  useEffect(() => { load().catch(e => setErr(e.message)); }, [load]);
+
+  async function run() {
+    setBusy(true); setErr(''); setSecs(0);
+    let finished = false;
+    try {
+      await streamCouncil('/memo', { theme }, (event, d) => {
+        if (event === 'status') setSecs(d.seconds);
+        if (event === 'error') { finished = true; setErr(d.message); }
+        if (event === 'memo') { finished = true; setMemos(m => [d, ...(m || [])]); setIdx(0); }
+      });
+    } catch { /* handled below: the run carries on server-side */ }
+    if (!finished) setErr('Lost the connection. The memo is still being written, so tap Reload in a minute instead of running it again.');
+    setBusy(false);
+    window.dispatchEvent(new Event('council-done'));
+  }
+
+  const m = memos?.[idx];
+  return (
+    <div className="flex-1 w-full max-w-4xl mx-auto px-3 py-3 flex flex-col gap-3">
+      <form onSubmit={e => { e.preventDefault(); if (!busy) run(); }} className="flex flex-col sm:flex-row gap-2">
+        <input value={theme} onChange={e => setTheme(e.target.value)} maxLength={500} aria-label="Macro theme"
+          placeholder="Theme, or leave blank for today's biggest"
+          className="flex-1 bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-base text-white focus:outline-none focus:ring-1 focus:ring-indigo-500" />
+        <button disabled={busy} className="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold disabled:opacity-50">
+          {busy ? `Searching… ${secs}s` : 'Write memo'}</button>
+      </form>
+      <div className="text-[11px] text-gray-500">Searches current news, then writes 5–6 ideas. Each run costs money and counts toward your AI cap; saved memos are free to reopen.</div>
+      {err && <div className="text-sm text-red-400">{err}{' '}
+        <button onClick={() => load().then(() => setErr('')).catch(e => setErr(e.message))} className="underline text-gray-300">Reload</button></div>}
+      {memos?.length > 1 && (
+        <select value={idx} onChange={e => setIdx(Number(e.target.value))} aria-label="Saved memos"
+          className="bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-200">
+          {memos.map((x, i) => <option key={x.at} value={i}>{x.at.slice(0, 10)} · {x.theme}</option>)}
+        </select>)}
+      {memos && !m && !busy && <div className="text-sm text-gray-500">No memos yet.</div>}
+      {m && (
+        <>
+          <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
+            <div className="text-lg font-semibold text-white">{m.theme}</div>
+            <p className="text-sm text-gray-300 mt-1">{m.theme_summary}</p>
+            {m.what_would_break_it && <p className="text-sm text-gray-400 mt-2"><span className="text-orange-400">Breaks if:</span> {m.what_would_break_it}</p>}
+            <div className="text-[11px] text-gray-600 mt-2">{m.at.slice(0, 16).replace('T', ' ')} · {m.searches} searches · ${m.costUSD.toFixed(2)}</div>
+          </div>
+          {m.searches === 0 && <div className="text-sm text-yellow-500">This memo ran no searches, so it may rest on old information.</div>}
+          {m.trades.map((t, i) => (
+            <div key={i} className={`bg-gray-900 border border-gray-800 border-l-2 rounded-xl p-3 ${t.direction === 'long' ? 'border-l-green-500' : 'border-l-red-500'}`}>
+              <div className="flex items-baseline gap-2">
+                <span className="font-semibold text-white">{t.ticker}</span>
+                <span className={`text-xs font-semibold uppercase ${t.direction === 'long' ? 'text-green-400' : 'text-red-400'}`}>{t.direction}</span>
+                {t.order && <span className="text-[10px] px-1.5 rounded bg-gray-800 text-gray-300">{t.order} order</span>}
+                <span className="ml-auto font-mono text-sm text-gray-300">
+                  {t.quote ? `$${t.quote.last.toFixed(2)}` : <span className="text-yellow-500 text-xs">{m.quoteError ? 'quote unavailable' : 'no quote, check ticker'}</span>}
+                </span>
+              </div>
+              <div className="text-xs text-gray-500">{[t.company, t.category, t.timeframe, t.conviction && `conviction ${t.conviction}/5`].filter(Boolean).join(' · ')}</div>
+              <p className="text-sm text-gray-200 mt-1.5">{t.thesis}</p>
+              <dl className="text-xs text-gray-400 mt-1.5 flex flex-col gap-0.5">
+                {[['Catalyst', t.catalyst], ['Risk', t.risk], ['Priced in', t.already_priced]].filter(([, v]) => v).map(([k, v]) => (
+                  <div key={k}><dt className="inline text-gray-500">{k}: </dt><dd className="inline">{v}</dd></div>))}
+              </dl>
+            </div>))}
+          <div className="text-[11px] text-gray-600">Prices are Schwab quotes from when the memo was written.</div>
+          {m.sources.length > 0 && (
+            <div className="text-xs text-gray-500">
+              <div className="uppercase tracking-wide text-[11px] mb-1">Sources</div>
+              <ul className="flex flex-col gap-1">
+                {m.sources.map(s => <li key={s.url}><a href={s.url} target="_blank" rel="noopener noreferrer" className="text-indigo-300 hover:underline break-words">{s.title}</a>{s.age ? ` · ${s.age}` : ''}</li>)}
+              </ul>
+            </div>)}
+        </>)}
+    </div>
+  );
+}
+
 // ─── Passcode gate ───────────────────────────────────────────────────────────
 function PasscodeScreen({ onSubmit, wrong }) {
   const [v, setV] = useState('');
@@ -3411,6 +3645,7 @@ export default function App() {
 function MainApp() {
   const [tab,          setTab]          = useState(() =>
     (typeof window !== 'undefined' && window.innerWidth < 768) ? 'watch' : 'screener');
+  const hasFilters = tab === 'screener' || tab === 'positions';
   const [collateralCap,setCollateralCap]= useState(12000);
   const [collateralFloor,setCollateralFloor] = useState(0);
   const [minPremium,   setMinPremium]   = useState(0);
@@ -3449,13 +3684,13 @@ function MainApp() {
 
       {/* ── TOP BAR ── */}
       <div className="sticky top-0 z-20 bg-gray-900 border-b border-gray-800 px-3 sm:px-6 py-3">
-        <div className={`flex flex-wrap items-end ${tab === 'watch' || tab === 'pnl' ? 'gap-3' : 'gap-6'}`}>
+        <div className={`flex flex-wrap items-end ${!hasFilters ? 'gap-3' : 'gap-6'}`}>
           <div className="flex items-baseline gap-2 mr-1">
             <span className="text-lg font-bold text-white tracking-tight">WheelScan</span>
             <span className="text-xs text-gray-500">CSP Screener</span>
           </div>
 
-          <div className={tab === 'watch' || tab === 'pnl' ? 'hidden' : 'contents'}>
+          <div className={!hasFilters ? 'hidden' : 'contents'}>
           {/* collateral floor — filter only, not scored */}
           <div className="flex flex-col gap-1 min-w-[160px]">
             <label className="text-xs text-gray-400">
@@ -3537,12 +3772,12 @@ function MainApp() {
           </div>
 
           {/* AI spend + tab switcher */}
-          <div className="ml-auto flex items-center gap-3">
-          {tab !== 'watch' && tab !== 'pnl' && <CouncilSpend />}
-          <div className="flex items-center gap-0.5 bg-gray-800 rounded-lg p-0.5">
-            {['watch', 'screener', 'positions', 'pnl'].map(t => (
+          <div className="ml-auto max-w-full flex flex-wrap items-center justify-end gap-3">
+          {(hasFilters || tab === 'memo') && <CouncilSpend />}
+          <div className="max-w-full overflow-x-auto flex items-center gap-0.5 bg-gray-800 rounded-lg p-0.5">
+            {['watch', 'screener', 'positions', 'pnl', 'congress', 'memo'].map(t => (
               <button key={t} onClick={() => setTab(t)}
-                className={`px-3 sm:px-4 py-1.5 rounded-md text-sm font-medium transition-colors capitalize
+                className={`px-2 sm:px-4 py-1.5 rounded-md text-[13px] sm:text-sm font-medium transition-colors capitalize
                   ${tab === t ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-gray-200'}`}>
                 {t === 'pnl' ? 'P/L' : t.charAt(0).toUpperCase() + t.slice(1)}
               </button>
@@ -3559,6 +3794,8 @@ function MainApp() {
       {tab === 'positions'  && <PositionsTab />}
       {tab === 'watch'      && <WatchTab />}
       {tab === 'pnl'        && <PnlTab />}
+      {tab === 'congress'   && <CongressTab />}
+      {tab === 'memo'       && <MemoTab />}
     </div>
   );
 }

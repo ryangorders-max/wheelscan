@@ -12,6 +12,8 @@ from fastapi.responses import StreamingResponse
 
 from data import scan_watchlist, get_stock_info, get_heatmap, score_results, record_iv_history, earnings_warnings, get_covered_call, get_covered_call_heatmap, scan_covered_calls
 import council
+import congress
+import memo
 from quality import attach_quality
 from rolls import get_rolls
 from watch import get_watch, default_symbols
@@ -309,7 +311,60 @@ def news(symbol: str):
 @app.get("/watch")
 def watch():
     """Quick watchlist: live quotes + earnings + what you hold, for the phone view."""
+    congress.kick()                          # opening the app keeps the Congress tab current
     return get_watch(positions.with_positions(read_config()))
+
+
+def _congress_scope(cfg: dict) -> tuple[list[str], set[str]]:
+    """(watchlist + everything held, the held ones: shares or short options)."""
+    held = {w["symbol"].upper() for w in cfg.get("watchlist", []) if (w.get("shares") or 0) > 0}
+    held |= {str(o.get("symbol", "")).upper() for o in cfg.get("openOptions", [])} - {""}
+    symbols = _symbols(cfg)
+    return symbols + sorted(held - set(symbols)), held
+
+
+@app.get("/congress")
+def congress_view():
+    """Congress trades in names you watch or hold (Bargo). Reads the cache; refreshes behind it."""
+    symbols, held = _congress_scope(positions.with_positions(read_config()))
+    started = congress.kick()
+    out = congress.view_mine(symbols, held)
+    out["refreshing"] = out["refreshing"] or started
+    return out
+
+
+@app.get("/congress/market")
+def congress_market():
+    """Big trades and the most-traded names across all of Congress."""
+    _, held = _congress_scope(positions.with_positions(read_config()))
+    started = congress.kick()
+    out = congress.view_market(held)
+    out["refreshing"] = out["refreshing"] or started
+    return out
+
+
+class MemoRequest(BaseModel):
+    theme: str = ""          # blank = let it pick today's dominant theme
+
+
+@app.post("/memo")
+async def memo_run(req: MemoRequest):
+    """Macro memo over SSE. Each call is a paid run (or joins the one in progress)."""
+    async def events():
+        async for event, data in memo.run(req.theme):
+            yield f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/memo/history")
+def memo_history():
+    """Saved memos, newest first. Free."""
+    return memo.history()
 
 
 @app.get("/open-options")
