@@ -2253,6 +2253,12 @@ function StrategyCard({ s, test = false }) {
             <span className="text-lg font-bold text-white">{s.symbol}</span>
             <span className="text-sm text-gray-300">{s.label}</span>
             {s.earnings && <span className="text-[11px] font-semibold text-orange-300 bg-orange-950 rounded px-1.5">ER {shortDate(s.earnings)}</span>}
+            {s.breached?.length > 0 && <span className="text-[11px] font-semibold text-red-300 bg-red-950 rounded px-1.5" title="Stock is through your short strike">{s.breached.join(' ')} breached</span>}
+            {s.assignmentRisk && (
+              <span className={`text-[11px] font-semibold rounded px-1.5 ${s.assignmentRisk.level === 'high' ? 'text-red-200 bg-red-900' : 'text-yellow-200 bg-yellow-900/60'}`}
+                title={`In-the-money ${s.assignmentRisk.strike} call, ex-dividend ${s.assignmentRisk.exDate}${s.assignmentRisk.estimated ? ' (estimated)' : ''}: dividend $${s.assignmentRisk.dividend} vs the call's time value $${s.assignmentRisk.extrinsic}. Time value below the dividend = likely exercised the day before ex-div.`}>
+                {s.assignmentRisk.level === 'high' ? 'Early assignment risk' : 'Ex-div watch'} {shortDate(s.assignmentRisk.exDate)}
+              </span>)}
           </div>
           <div className="text-xs text-gray-500 font-mono">{legs} · {multiExp ? 'front exp' : 'exp'} {shortDate(s.expiration)} · {s.dte}d · stock ${s.price}</div>
         </div>
@@ -2267,6 +2273,11 @@ function StrategyCard({ s, test = false }) {
           <div key={k} className="flex justify-between gap-2"><span className="text-gray-500">{k}</span><span className="font-mono text-gray-100 text-right">{v}</span></div>))}
       </div>
 
+      {s.assignmentRisk?.level === 'high' && (
+        <div className="rounded-lg bg-red-950/60 border border-red-900 px-3 py-2 text-xs text-red-200">
+          Ex-dividend {shortDate(s.assignmentRisk.exDate)}{s.assignmentRisk.estimated ? ' (estimated)' : ''}: the ${s.assignmentRisk.strike} call has only ${s.assignmentRisk.extrinsic.toFixed(2)} of time value left,
+          less than the ${s.assignmentRisk.dividend.toFixed(2)} dividend, so it's likely to be exercised the day before. Roll it out or up before then if you want to keep the shares and the dividend.
+        </div>)}
       <div className="rounded-lg bg-gray-800/60 px-3 py-2 text-xs flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className="text-yellow-300 font-semibold">
           {gtcIn !== '' ? (test ? 'Close target' : 'What-if close')
@@ -2531,6 +2542,36 @@ function StrategyTester() {
   );
 }
 
+// Whole-book roll-up above the cards.
+function PortfolioTotals({ t }) {
+  if (!t || !t.positions) return null;
+  const up = t.pnlNow >= 0;
+  const cells = [
+    ['P/L now', <span className={up ? 'text-green-400' : 'text-red-400'}>{up ? '+' : ''}{money(t.pnlNow)}</span>],
+    ['Theta / day', <span className={t.thetaPerDay >= 0 ? 'text-green-400' : 'text-red-400'}>{t.thetaPerDay >= 0 ? '+' : ''}{money(t.thetaPerDay)}</span>],
+    ['Delta', <span title="What the whole book gains or loses if every underlying rises 1% together">{t.deltaDollarsPer1pct >= 0 ? '+' : ''}{money(t.deltaDollarsPer1pct)} per +1%</span>],
+    ['Capital at risk', <span title="Cash-secured put collateral plus spread max losses">{money(t.capitalAtRisk)}</span>],
+    ['Credit open', money(t.creditOpen)],
+    ['Shares under calls', money(t.sharesCovered)],
+  ];
+  return (
+    <div className="bg-gray-900 border border-gray-800 rounded-xl p-3">
+      <div className="flex justify-between items-baseline mb-2">
+        <span className="text-[11px] uppercase tracking-wide text-gray-500">Portfolio · {t.positions} positions</span>
+        {t.warnings > 0 && <span className="text-[11px] font-semibold text-red-300">{t.warnings} need a look ↓</span>}
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1 text-xs">
+        {cells.map(([k, v]) => (
+          <div key={k} className="flex justify-between gap-2"><span className="text-gray-500">{k}</span><span className="font-mono text-gray-100 text-right">{v}</span></div>))}
+      </div>
+      {t.byExpiration?.length > 1 && (
+        <div className="mt-2 pt-2 border-t border-gray-800 flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono text-gray-400">
+          {t.byExpiration.map(e => <span key={e.expiration}>{shortDate(e.expiration)}: {e.positions} · {money(e.capital)} at risk</span>)}
+        </div>)}
+    </div>
+  );
+}
+
 function PnlTab() {
   const [data, setData] = useState(null);
   const [err, setErr] = useState('');
@@ -2549,6 +2590,7 @@ function PnlTab() {
         <button onClick={load} className="px-2 py-0.5 rounded bg-gray-800 text-gray-300">{loading ? 'Loading…' : '↻ Refresh'}</button>
       </div>
       {err && <div className="text-sm text-red-400">{err}</div>}
+      <PortfolioTotals t={data?.totals} />
       <StrategyTester />
       {data?.ordersError && <div className="text-xs text-yellow-500">Couldn't read open orders from Schwab, so GTCs show the 60% rule instead ({data.ordersError}).</div>}
       {!loading && !err && strategies.length === 0 && <div className="text-sm text-gray-500">No open option positions at Schwab.</div>}

@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import math
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+import time
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import earnings_av
@@ -64,6 +65,105 @@ def implied_vol(price: float, S: float, K: float, T: float, is_put: bool) -> Opt
         else:
             lo = mid
     return (lo + hi) / 2
+
+
+# ── dividends (for early-assignment risk on short calls) ─────────────────
+_div_cache: dict[str, tuple[float, Optional[dict]]] = {}
+DIV_CACHE_S = 12 * 3600
+
+
+def _as_date(v) -> Optional[date]:
+    if v in (None, "", 0):
+        return None
+    if isinstance(v, (int, float)):            # epoch seconds (Yahoo)
+        try:
+            return datetime.fromtimestamp(v, tz=timezone.utc).date()
+        except (OverflowError, OSError, ValueError):
+            return None
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return None
+
+
+def next_dividend(symbol: str, today: Optional[date] = None) -> Optional[dict]:
+    """Next ex-dividend date and per-payment amount: {exDate, amount,
+    estimated, source}, or None for a stock that pays none. Schwab first
+    (nextDividendDate / dividendPayAmount); if Schwab only has the LAST
+    ex-date, the next one is estimated one payment period later. Yahoo as
+    a fallback. Cached 12h."""
+    today = today or date.today()
+    hit = _div_cache.get(symbol)
+    if hit and time.time() - hit[0] < DIV_CACHE_S:
+        return hit[1]
+    out = None
+    try:
+        f = (schwab_source.get_fundamentals([symbol]) or {}).get(symbol) or {}
+        freq = int(_fnum(f.get("dividendFreq") or f.get("divFreq")) or 4) or 4
+        amt = _fnum(f.get("dividendPayAmount") or f.get("divPayAmount"))
+        if not amt and _fnum(f.get("dividendAmount") or f.get("divAmount")):
+            amt = _fnum(f.get("dividendAmount") or f.get("divAmount")) / freq
+        nxt = _as_date(f.get("nextDividendDate") or f.get("nextDivExDate"))
+        last = _as_date(f.get("dividendDate") or f.get("divExDate"))
+        est = False
+        if (not nxt or nxt < today) and last:
+            nxt, est = last, True
+            while nxt < today:
+                nxt += timedelta(days=round(365 / freq))
+        if amt and nxt:
+            out = {"exDate": nxt.isoformat(), "amount": round(amt, 4), "estimated": est, "source": "schwab"}
+    except Exception:
+        out = None
+    if out is None:
+        try:
+            import yfinance as yf
+            info = yf.Ticker(symbol).info or {}
+            nxt = _as_date(info.get("exDividendDate"))
+            rate = _fnum(info.get("dividendRate"))
+            amt = _fnum(info.get("lastDividendValue")) or (rate / 4 if rate else None)
+            est = False
+            if nxt and nxt < today and amt:
+                est = True
+                while nxt < today:
+                    nxt += timedelta(days=91)
+            if amt and nxt:
+                out = {"exDate": nxt.isoformat(), "amount": round(amt, 4), "estimated": est, "source": "yahoo"}
+        except Exception:
+            out = None
+    _div_cache[symbol] = (time.time(), out)
+    return out
+
+
+def _fnum(v) -> Optional[float]:
+    try:
+        f = float(v)
+        return f if f == f else None
+    except (TypeError, ValueError):
+        return None
+
+
+def assignment_risk(L: list[dict], S: float, div: Optional[dict], today: date) -> Optional[dict]:
+    """Early-assignment risk on short calls: in the money, an ex-dividend
+    date before the call expires, and the call's time value (extrinsic)
+    smaller than the dividend. That's when the holder does better
+    exercising the day before ex-div to collect the dividend."""
+    if not div:
+        return None
+    ex = date.fromisoformat(div["exDate"])
+    worst = None
+    for l in L:
+        if l["isPut"] or l["qty"] >= 0 or not (today <= ex < l["exp"]):
+            continue
+        intrinsic = max(0.0, S - l["strike"])
+        if intrinsic <= 0:
+            continue
+        extrinsic = max(0.0, l["mid"] - intrinsic)
+        level = "high" if extrinsic < div["amount"] else "watch"
+        r = {"level": level, "strike": l["strike"], "exDate": div["exDate"], "dividend": div["amount"],
+             "extrinsic": round(extrinsic, 2), "estimated": div["estimated"]}
+        if worst is None or (level == "high" and worst["level"] != "high"):
+            worst = r
+    return worst
 
 
 # ── strategy naming ──────────────────────────────────────────────────────
@@ -125,7 +225,7 @@ def match_close_order(legs: list[dict], orders: list[dict]) -> Optional[dict]:
 # ── one strategy ─────────────────────────────────────────────────────────
 def _leg_quote(chain: dict, leg: dict) -> dict:
     rows = chain.get(leg["expiration"])
-    out = {"mid": None, "iv": None, "theta": None}
+    out = {"mid": None, "iv": None, "theta": None, "delta": None}
     if rows is None or rows.empty:
         return out
     m = rows[(rows["strike"] - leg["strike"]).abs() < 1e-6]
@@ -137,6 +237,8 @@ def _leg_quote(chain: dict, leg: dict) -> dict:
         out["iv"] = float(iv) if iv is not None and iv == iv and iv > 0 else None
         th = r.get("theta")
         out["theta"] = float(th) if th is not None and th == th else None
+        de = r.get("delta")
+        out["delta"] = float(de) if de is not None and de == de else None
     if out["iv"] is None:   # strike missing or no IV: borrow the nearest strike's
         near = rows.dropna(subset=["impliedVolatility"])
         if not near.empty:
@@ -173,7 +275,7 @@ def build(symbol: str, legs: list[dict], orders: list[dict], shares: int,
         mid = q["mid"] if q["mid"] is not None else bs(S, leg["strike"], T0, iv, is_put)
         offset = mid - bs(S, leg["strike"], T0, iv, is_put)   # market vs model today
         L.append({**leg, "isPut": is_put, "exp": exp, "days": ldays, "iv": iv, "mid": mid,
-                  "theta": q["theta"], "offset": offset})
+                  "theta": q["theta"], "delta": q["delta"], "offset": offset})
 
     units = min(abs(l["qty"]) for l in L)
 
@@ -261,6 +363,26 @@ def build(symbol: str, legs: list[dict], orders: list[dict], shares: int,
     elif max_loss is not None and max_loss < 0:
         collateral = -max_loss
 
+    # position delta in share terms (Schwab's per-share delta; model fallback)
+    def leg_delta(l):
+        if l["delta"] is not None:
+            return l["delta"]
+        T = max(l["days"], 0.5) / 365.0
+        sq = l["iv"] * math.sqrt(T)
+        d1 = (math.log(S / l["strike"]) + (R + 0.5 * l["iv"] ** 2) * T) / sq
+        return _norm_cdf(d1) - (1 if l["isPut"] else 0)
+    delta_sh = sum(l["qty"] * leg_delta(l) * 100 for l in L) + sum(st["qty"] for st in stock)
+    if not stock and label(legs, shares) == "Covered call":
+        delta_sh += 100 * abs(L[0]["qty"])      # the shares under the call count toward the book's delta
+    breached = [f"{l['strike']:g}{'P' if l['isPut'] else 'C'}" for l in L
+                if l["qty"] < 0 and ((l["isPut"] and S < l["strike"]) or (not l["isPut"] and S > l["strike"]))]
+    risk = None
+    if any(not l["isPut"] and l["qty"] < 0 for l in L):
+        try:
+            risk = assignment_risk(L, S, next_dividend(symbol, today), today)
+        except Exception:
+            risk = None
+
     out_legs = [{"putCall": l["putCall"], "strike": l["strike"], "qty": l["qty"], "expiration": l["expiration"],
                  "avgPrice": l["avgPrice"], "mid": round(l["mid"], 2), "iv": round(l["iv"] * 100, 1)} for l in L]
     out_legs += [{"putCall": "STOCK", "qty": st["qty"], "avgPrice": st["avgPrice"]} for st in stock]
@@ -275,6 +397,8 @@ def build(symbol: str, legs: list[dict], orders: list[dict], shares: int,
         "breakevens": breakevens, "thetaPerDay": round(theta_day, 2),
         "returnOnRisk": round(open_opt / collateral * 100, 1) if collateral and open_opt > 0 else None,
         "expectedMove": round(em, 2), "gtc": gtc,
+        "deltaShares": round(delta_sh, 1), "collateral": round(collateral, 2) if collateral else None,
+        "breached": breached, "assignmentRisk": risk,
         "earnings": er.isoformat() if er and today <= er <= last else None,
         "decay": decay, "curve": curve, "halfwayDate": halfway.isoformat(),
     }
@@ -358,4 +482,33 @@ def get_pnl() -> dict:
 
     with ThreadPoolExecutor(max_workers=4) as ex:
         out = list(ex.map(one, sorted(groups, key=lambda k: (k[1], k[0]))))
-    return {"strategies": out, "ordersError": orders_err}
+    return {"strategies": out, "ordersError": orders_err, "totals": totals(out)}
+
+
+def totals(strategies: list[dict]) -> dict:
+    """Portfolio roll-up across every open option strategy."""
+    ok = [s for s in strategies if not s.get("error")]
+    cash_secured = sum(s["collateral"] or 0 for s in ok if s["label"] != "Covered call")
+    covered = sum(s["collateral"] or 0 for s in ok if s["label"] == "Covered call")
+    return {
+        "positions": len(ok),
+        "thetaPerDay": round(sum(s["thetaPerDay"] for s in ok), 2),
+        "pnlNow": round(sum(s["pnlNow"] for s in ok), 2),
+        "creditOpen": round(sum(s["credit"] for s in ok if s["credit"] > 0), 2),
+        # $ the book gains or loses if every underlying moves up 1% together
+        "deltaDollarsPer1pct": round(sum(s["deltaShares"] * s["price"] * 0.01 for s in ok), 2),
+        "capitalAtRisk": round(cash_secured, 2),     # CSP collateral + spread max losses
+        "sharesCovered": round(covered, 2),          # shares under covered calls, at market
+        "warnings": sum(1 for s in ok if s["breached"] or (s.get("assignmentRisk") or {}).get("level") == "high"),
+        "byExpiration": _by_exp(ok),
+    }
+
+
+def _by_exp(ok: list[dict]) -> list[dict]:
+    agg: dict[str, dict] = {}
+    for s in ok:
+        a = agg.setdefault(s["expiration"], {"expiration": s["expiration"], "positions": 0, "credit": 0.0, "capital": 0.0})
+        a["positions"] += 1
+        a["credit"] += max(s["credit"], 0)
+        a["capital"] += (s["collateral"] or 0) if s["label"] != "Covered call" else 0
+    return [{**v, "credit": round(v["credit"], 2), "capital": round(v["capital"], 2)} for _, v in sorted(agg.items())]
