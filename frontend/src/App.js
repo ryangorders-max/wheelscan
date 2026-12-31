@@ -2612,6 +2612,8 @@ function PositionsTab() {
   const [ccCouncilSym,    setCcCouncilSym]    = useState(null); // symbol with the covered-call council open
   const [schwabPos,       setSchwabPos]       = useState({});   // {SYM: {shares, costBasis}} live from Schwab
   const [schwabErr,       setSchwabErr]       = useState(null);
+  const [soldSyms,        setSoldSyms]        = useState([]);   // sold at Schwab: their typed shares/basis are ignored
+  const [oldBasis,        setOldBasis]        = useState({});   // {SYM: typed basis left over from a lot since sold}
   const inputRef = useRef(null);
 
   useEffect(() => {
@@ -2621,9 +2623,16 @@ function PositionsTab() {
       .catch(() => {});
     fetch(`${API}/positions/shares`)
       .then(r => r.ok ? r.json() : { positions: {}, error: `HTTP ${r.status}` })
-      .then(d => { setSchwabPos(d.positions || {}); setSchwabErr(d.error || null); })
+      .then(d => { setSchwabPos(d.positions || {}); setSchwabErr(d.error || null); setSoldSyms(d.sold || []); setOldBasis(d.oldBasis || {}); })
       .catch(e => setSchwabErr(e.message));
   }, []);
+
+  // A saved entry without the shares/basis of a lot that was sold at Schwab.
+  const dropSold = useCallback(w => {
+    if (soldSyms.includes(w.symbol)) return { ...w, shares: null, costBasis: null };
+    if (oldBasis[w.symbol] != null && w.costBasis === oldBasis[w.symbol]) return { ...w, costBasis: null };
+    return w;
+  }, [soldSyms, oldBasis]);
 
   // What's shown: the saved list with Schwab's share counts laid over it, plus
   // any Schwab holding not on it yet. Schwab's count wins; a typed cost basis
@@ -2631,7 +2640,7 @@ function PositionsTab() {
   // only notes/basis/condition edits are.
   const view = React.useMemo(() => {
     const saved = new Set(watchlist.map(w => w.symbol));
-    const merged = watchlist.map(w => {
+    const merged = watchlist.map(dropSold).map(w => {
       const p = schwabPos[w.symbol];
       return p
         ? { ...w, shares: p.shares, costBasis: w.costBasis || p.costBasis, schwabCostBasis: p.costBasis, fromSchwab: true, saved: true }
@@ -2645,7 +2654,7 @@ function PositionsTab() {
     });
     const held = w => (w.shares ?? 0) > 0;
     return [...merged.filter(held), ...merged.filter(w => !held(w))];
-  }, [watchlist, schwabPos]);
+  }, [watchlist, schwabPos, dropSold]);
 
   async function persistWatchlist(next) {
     const current = await fetch(`${API}/config`).then(r => r.json());
@@ -2686,10 +2695,18 @@ function PositionsTab() {
   }
 
   function handleChipUpdate(sym, patch) {
+    // typing shares or a basis for a sold name starts it fresh: the sold
+    // lot's other number is cleared rather than coming back
+    const restart = soldSyms.includes(sym) && ('shares' in patch || 'costBasis' in patch);
+    if (restart) {
+      patch = { shares: null, costBasis: null, ...patch };
+      setSoldSyms(prev => prev.filter(s => s !== sym));
+    }
     const next = watchlist.some(w => w.symbol === sym)
       ? watchlist.map(w => w.symbol === sym ? { ...w, ...patch } : w)
       : [...watchlist, { symbol: sym, entryCondition: 'Any', notes: '', costBasis: null, shares: null, ...patch }];
     setWatchlist(next);
+    if (restart) fetch(`${API}/positions/sold/${sym}/clear`, { method: 'POST' }).catch(() => {});
     persistWatchlist(next).catch(() => {});
   }
 
@@ -2728,7 +2745,7 @@ function PositionsTab() {
   return (
     <div className={`flex-1 overflow-auto px-6 py-6 ${ccCouncilSym ? 'max-w-6xl' : 'max-w-4xl'}`}>
       <h2 className="text-sm font-semibold text-gray-300 mb-1">Positions</h2>
-      <p className="text-xs text-gray-600 mb-1">Shares in your Schwab account load automatically (tagged Schwab). Type in shares held anywhere else. A cost basis you type wins over Schwab's average cost. The Screener scans your Watchlist plus everything held here.</p>
+      <p className="text-xs text-gray-600 mb-1">Shares in your Schwab account load automatically (tagged Schwab). When you sell there, they drop off. Type in shares held anywhere else. A cost basis you type wins over Schwab's average cost. The Screener scans your Watchlist plus everything held here.</p>
       {schwabErr && <p className="text-xs text-yellow-500 mb-1">Couldn't reach Schwab for share positions ({schwabErr}), so typed share counts are shown.</p>}
       <p className="text-xs text-gray-700 mb-5">Positions persist across redeploys as long as a Railway volume is attached to this service. Without one, edits still live in the running container and reset to <code className="text-gray-600">config.default.json</code> on the next deploy.</p>
 
@@ -2763,7 +2780,7 @@ function PositionsTab() {
         <div className="flex flex-col gap-2 mt-4">
           {view.map(item => {
             const { symbol: sym, entryCondition, notes, costBasis, shares, fromSchwab, schwabCostBasis, targetDelta } = item;
-            const typedBasis  = watchlist.find(w => w.symbol === sym)?.costBasis ?? null;
+            const typedBasis  = watchlist.map(dropSold).find(w => w.symbol === sym)?.costBasis ?? null;
             const isExpanded  = expandedSym === sym;
             const hasInfo     = (entryCondition && entryCondition !== 'Any') || notes || costBasis;
             const hasPosition = costBasis && shares;

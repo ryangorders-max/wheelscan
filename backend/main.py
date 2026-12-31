@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import secrets
@@ -50,6 +51,7 @@ def _bootstrap() -> None:
 
 _bootstrap()
 council.init_storage(DATA_DIR)
+positions.init_storage(DATA_DIR)
 
 app = FastAPI(title="WheelScan API")
 
@@ -414,9 +416,16 @@ def pnl_test(req: TestRequest):
 
 @app.get("/positions/shares")
 def share_positions():
-    """Long stock held in the Schwab account: {positions: {SYM: {shares, costBasis}}, error}."""
-    data, err = positions.schwab_shares()
-    return {"positions": data, "error": err}
+    """Long stock held in the Schwab account: {positions: {SYM: {shares, costBasis}},
+    error, sold: [SYM], oldBasis: {SYM: typed basis from a lot since sold}}."""
+    return positions.share_view(read_config())
+
+
+@app.post("/positions/sold/{symbol}/clear")
+def clear_sold(symbol: str):
+    """Typing shares for a name sold at Schwab (say, bought at Fidelity) makes them count."""
+    positions.forget_sale(symbol)
+    return {"ok": True}
 
 
 @app.get("/covered-calls")
@@ -462,7 +471,7 @@ async def council_run(symbol: str, req: CouncilRequest):
     Streams Server-Sent Events: context → opinion ×3 (as each model finishes)
     → synthesis (disagreement map) → done (cost). One run ≈ 4 paid calls.
     """
-    cfg = read_config()
+    cfg = await asyncio.to_thread(lambda: positions.with_positions(read_config()))
 
     async def events():
         async for event, data in council.run_council(symbol.upper(), cfg, req.contract, req.force):
