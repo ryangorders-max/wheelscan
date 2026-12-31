@@ -24,3 +24,4 @@ frontend/build/
 
 # Runtime caches (live on the Railway volume)
 backend/earnings_calendar.json
+backend/schwab_seen.json
